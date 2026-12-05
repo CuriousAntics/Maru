@@ -1,3 +1,5 @@
+import { createStreamProviders } from './stream-providers.js';
+import { startStreamAlertWorker } from './stream-alerts.js';
 import { announcementDependencies } from './announcement-discord.js';
 import { startAnnouncementWorker } from './announcements.js';
 import { welcomeDependencies } from './welcome-discord.js';
@@ -80,6 +82,7 @@ async function main(): Promise<void> {
   const scamFeed = createScamFeed(pool);
   const raidDeps = raidDependencies(client, guildId, token, communityEvents);
   const announcementDeps = announcementDependencies(client, guildId, token);
+  const streamAlertDeps = {discord: announcementDeps, providers: createStreamProviders({twitchClientId: process.env.TWITCH_CLIENT_ID, twitchClientSecret: process.env.TWITCH_CLIENT_SECRET, youtubeKey: process.env.YOUTUBE_API_KEY})};
   const welcomeDeps = welcomeDependencies(client, guildId, token, memberEvents);
   const dashboard = createDashboardHandler({
     pool, guildId, config: webConfig,
@@ -91,6 +94,7 @@ async function main(): Promise<void> {
       return { id: message.id, channel_id: message.channel_id };
     },
     readLogChannels,
+    streamAlertDependencies: streamAlertDeps,
     announcementDependencies: announcementDeps,
     readWelcomeResources: welcomeDeps.resources,
     readFormIdentity: formIdentityReader(client, guildId),
@@ -111,6 +115,7 @@ async function main(): Promise<void> {
       }
     },
   });
+  const streamAlertWorker = startStreamAlertWorker(pool, guildId, streamAlertDeps, () => !stopping && client.isReady());
   const announcementWorker = startAnnouncementWorker(pool, guildId, announcementDeps, () => !stopping && client.isReady());
   const welcomeWorker = startWelcomeWorker(pool, guildId, welcomeDeps, () => memberEvents && !stopping && client.isReady());
   const formsWorker = startFormsWorker(pool, guildId, formsDelivery(token, readLogChannels, warningDeps.readActorRoles), () => !stopping && client.isReady());
@@ -172,7 +177,7 @@ async function main(): Promise<void> {
     stopping = true;
     const deadline = setTimeout(() => process.exit(exitCode || 1), 10000);
     deadline.unref();
-    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop()]);
+    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop()]);
     if (stoppedWorkers.some((result) => result.status === 'rejected')) console.error('An automation worker could not finish shutdown; review saved work after restart.');
     await client.destroy();
     await Promise.allSettled([
