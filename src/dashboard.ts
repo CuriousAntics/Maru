@@ -18,6 +18,7 @@ import { handleRaidPage } from './raid-web.js';
 import type { RaidDependencies } from './raid-settings.js';
 import { handleCommunityPage } from './community-web.js';
 import type { CommunityResources } from './community-settings.js';
+import type {SelfRoleDependencies} from './self-roles.js';
 import { handleHoneypotPage } from './honeypot-web.js';
 import type { HoneypotResources } from './honeypot-settings.js';
 import { handleAutoModPage } from './automod-web.js';
@@ -56,6 +57,7 @@ type Options = {
   scamFeedStatus?: () => ScamFeedStatus;
   raidDependencies?: RaidDependencies;
   readCommunityResources?: () => Promise<CommunityResources>;
+  selfRoleDependencies?: SelfRoleDependencies;
   readChatClearResources?: () => Promise<ChatClearResources>;
   readHoneypotResources?: () => Promise<HoneypotResources>;
   readAutoModResources?: () => Promise<AutoModResources>;
@@ -107,6 +109,7 @@ export function createDashboardHandler(options: Options) {
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+    const selfRolePost=path==='/community/self-roles';
     const routes = ['/', '/dashboard', '/auth/discord', '/auth/discord/callback', '/auth/logout', '/settings', '/settings/test-log', '/cases', '/automod', '/honeypot', '/community', '/links', '/chat-clear', '/custom-commands', '/forms', '/welcome', '/announcements', '/stream-alerts', '/social-workspace', '/action-log'];
     const socialMediaPath = /^\/social-workspace\/media\/[0-9a-f-]{36}$/.test(path);
     const formsPath = /^\/forms(?:\/(?:responses|files|delete|delete-response|delete-responses)\/[0-9a-f-]{36})?$/.test(path);
@@ -115,7 +118,7 @@ export function createDashboardHandler(options: Options) {
     const starboardMutation = /^\/starboards\/[^/]+\/(?:create|save|delete)$/.test(path);
     const caseDetail = /^\/cases\/([^/]+)$/.exec(path);
     const caseMutation = /^\/cases\/([^/]+)\/(correct|void)$/.exec(path);
-    if (!routes.includes(path) && !caseDetail && !caseMutation && !starboardPath && !raidPath && !formsPath && !socialMediaPath) {
+    if (!routes.includes(path) && !caseDetail && !caseMutation && !starboardPath && !raidPath && !formsPath && !socialMediaPath && !selfRolePost) {
       message(response, 404, 'Page not found', 'This page is not available.');
       return;
     }
@@ -123,7 +126,7 @@ export function createDashboardHandler(options: Options) {
       message(response, 503, 'Dashboard setup pending', 'Dashboard sign-in has not been configured yet.');
       return;
     }
-    const expectedMethod = (caseMutation || starboardMutation || ['/auth/logout', '/settings/test-log'].includes(path)) ? 'POST' : (formsPath && !path.startsWith('/forms/files/') || raidPath || ['/settings','/automod','/honeypot','/community','/links','/chat-clear','/custom-commands','/welcome','/announcements','/stream-alerts','/social-workspace','/action-log'].includes(path)) ? 'GET, POST' : 'GET';
+    const expectedMethod = (selfRolePost || caseMutation || starboardMutation || ['/auth/logout', '/settings/test-log'].includes(path)) ? 'POST' : (formsPath && !path.startsWith('/forms/files/') || raidPath || ['/settings','/automod','/honeypot','/community','/links','/chat-clear','/custom-commands','/welcome','/announcements','/stream-alerts','/social-workspace','/action-log'].includes(path)) ? 'GET, POST' : 'GET';
     if (!expectedMethod.split(', ').includes(request.method ?? '')) {
       response.setHeader('Allow', expectedMethod);
       message(response, 405, 'Method not allowed', 'Use the dashboard controls to continue.');
@@ -366,10 +369,10 @@ export function createDashboardHandler(options: Options) {
         html: (status,render) => html(response,status,render),redirect: (location) => redirect(response,location),
       }); return;
     }
-    if (path === '/community') {
+    if (path === '/community' || selfRolePost) {
       if (!options.readCommunityResources) throw new Error('COMMUNITY_RESOURCES_UNAVAILABLE');
       await handleCommunityPage(request,{ pool,guildId,actorId: session.user_id,token: sessionToken,origin: config.origin,access,
-        readRoles: readMemberRoles,readResources: options.readCommunityResources },{
+        readRoles: readMemberRoles,readResources: options.readCommunityResources,selfRoles:options.selfRoleDependencies },{
         html: (status,render) => html(response,status,render),redirect: (location) => redirect(response,location),
       }); return;
     }

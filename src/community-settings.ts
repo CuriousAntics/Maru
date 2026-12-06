@@ -32,6 +32,9 @@ export async function saveCommunitySettings(pool: Pick<Pool,'connect'>,input: {
  const res=await input.readResources(); if((input.tracking || input.assignRoles) && !res.eventsReady) throw new CommunityError('EVENTS_DISABLED');
  if(input.assignRoles && (await db.query('SELECT 1 FROM staff_roles WHERE guild_id=$1 AND role_id=ANY($2::text[])',[input.guildId,[input.nomad,input.community]])).rowCount) throw new CommunityError('INVALID_ROLES');
  if(input.assignRoles && [input.nomad,input.community].some((id) => !res.roles.some((r) => r.id===id && r.usable))) throw new CommunityError('INVALID_ROLES');
+ if((input.nomad||input.community)&&(await db.query(`SELECT 1 FROM self_role_panels p,
+ jsonb_array_elements(p.options || COALESCE(p.live->'options','[]'::jsonb)) option
+ WHERE p.guild_id=$1 AND NOT p.deleted AND option->>'roleId'=ANY($2::text[]) LIMIT 1`,[input.guildId,[input.nomad,input.community].filter(Boolean)])).rowCount)throw new CommunityError('INVALID_ROLES');
  if(input.tracking && (input.excluded.some((id) => !res.channels.some((c) => c.id===id)) || input.afk.some((id) => !res.voiceChannels.some((c) => c.id===id)))) throw new CommunityError('INVALID_CHANNELS');
  const after={ tracking_enabled: input.tracking,roles_enabled: input.assignRoles,nomad_role_id: input.nomad,community_role_id: input.community,
  excluded_channel_ids: [...input.excluded].sort(),afk_channel_ids: [...input.afk].sort(),message_threshold: input.messages,voice_seconds: input.voiceSeconds,window_days: input.days };
