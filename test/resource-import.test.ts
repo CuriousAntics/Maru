@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import {test,before,beforeEach,after} from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {readFile,readdir} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import type {Pool} from 'pg';
+import type {APIMessage} from 'discord.js';
+import {ChannelType,PermissionsBitField,PermissionFlagsBits,GatewayIntentBits,IntentsBitField} from 'discord.js';
+import {PGlite} from '@electric-sql/pglite';
+import {changeResourceImport,stepResourceImport,ResourceImportError,startResourceImportWorker} from '../src/resource-import.js';
+import type {ResourceImport,ResourceDependencies,ImportResources} from '../src/resource-import.js';
+import {resourceKey,resourceUrls,resourceCandidate,suggestResourceTags,resourcePost,importMarker} from '../src/resource-links.js';
+import type {ResourceItem} from '../src/resource-links.js';
+import {resourceImportDependencies} from '../src/resource-import-discord.js';
+import {createDashboardHandler} from '../src/dashboard.js';
+import {digest,formProof,randomToken} from '../src/web-security.js';
+const db=new PGlite(),guild='100000000000000001',other='100000000000000002',actor='200000000000000001',bot='200000000000000002',human='200000000000000003',admin='300000000000000001',mod='300000000000000002',source='400000000000000001',forum='400000000000000002',thread='400000000000000003',tag='600000000000000001',otherTag='600000000000000002';
+let id:string,token:string,roles:string[]|null,resources:ImportResources,messages:Map<string,APIMessage[]>,active:string[],archives:{ids:string[];next:string|null;more:boolean}[],sent:ResourceItem[],createFailure:'none'|'lost-before'|'lost-after'|'denied'|'limited',failSql:string|null,lockBusy:boolean,unlockFailed:boolean,discarded:boolean,tx:boolean,reads:{channel:string;before:string|null}[],inspectHook:(()=>Promise<void>)|undefined,readHook:(()=>Promise<void>)|undefined;
+async function query(sql:string,params?:unknown[]){if(lockBusy&&sql.includes('pg_try_advisory_lock'))return {rows:[{locked:false}],rowCount:1};if(unlockFailed&&sql.includes('pg_advisory_unlock'))throw Error('unlock');if(failSql&&(sql.includes(failSql)||params?.includes(failSql)))throw Error('Simulated persistence failure');const r=await db.query(sql,params);if(sql==='BEGIN')tx=true;if(sql==='COMMIT'||sql==='ROLLBACK')tx=false;return {rows:r.rows,rowCount:r.rows.length||r.affectedRows||0};}
+const pool={query,connect:async()=>({query,release(error?:Error){if(error)discarded=true;}})} as unknown as Pool;
+const msg=(n:number,content:string,patch={})=>({id:String(500000000000000000n+BigInt(n)),channel_id:source,type:0,content,author:{id:human,username:'artist',global_name:'Artist'},timestamp:'2026-12-06T18:00:00.000Z',embeds:[],...patch}) as APIMessage;
+const deps:ResourceDependencies={botId:()=>bot,readRoles:async()=>roles,inspect:async()=>{await inspectHook?.();return resources;},active:async()=>active,archived:async(_,before)=>archives[before?1:0]??{ids:[],next:null,more:false},messages:async(channel,before)=>{reads.push({channel,before});await readHook?.();return (messages.get(channel)??[]).filter(m=>!before||BigInt(m.id)<BigInt(before)).sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1).slice(0,100);},create:async(run,item)=>{assert.equal(tx,false);sent.push({...item});if(createFailure==='denied')throw {code:50013};if(createFailure==='limited')throw new ResourceImportError('RATE_LIMIT');if(createFailure==='lost-before')throw Error('lost');const payload=resourcePost(item,run.source_id).body.message;const posted=msg(900+sent.length,item.url,{...payload,channel_id:thread,author:{id:bot,username:'Maru',bot:true}});messages.set(thread,[...(messages.get(thread)??[]),posted]);active=[...new Set([...active,thread])];if(createFailure==='lost-after')throw Error('lost');return thread;}};
+const input=(patch={})=>({guildId:guild,actorId:actor,token,readRoles:async()=>roles,id,revision:0,action:'start' as const,source,forum,deps,...patch});
+const run=async()=>(await query('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,id])).rows[0] as ResourceImport;
+const items=async()=>(await query('SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 ORDER BY source_message::numeric,id',[guild,id])).rows as ResourceItem[];
+async function change(action:string,patch={}){return changeResourceImport(pool,input({action,revision:(await run()).revision,...patch}));}
+async function tick(){await query('UPDATE resource_imports SET next_at=NOW()');await stepResourceImport(pool,guild,deps);}
+async function scan(){await changeResourceImport(pool,input());for(let n=0;n<80;n++){const r=await run();if(r.paused)throw Error('Paused: '+r.error);if(r.phase==='review')return;await tick();}throw Error('Scan did not finish');}
+async function finish(){for(let n=0;n<80;n++){const r=await run();if(r.paused||r.phase==='completed'||r.phase==='review')return;await tick();}throw Error('Publication did not finish');}
+let handler:ReturnType<typeof createDashboardHandler>,base:string;const server=createServer((req,res)=>void handler(req,res));
+const request=(path='/resource-import',init:RequestInit={})=>fetch(base+path,{...init,redirect:'manual',headers:{cookie:`maru_session=${token}`,connection:'close',...init.headers}});
+const form=(patch:Record<string,string>={})=>new URLSearchParams({id,revision:'0',csrf:formProof(token,`resource-import:${id}:0::`),action:'start',source,forum,...patch});
+const post=(body=form(),origin=base)=>request('/resource-import',{method:'POST',headers:{origin,'content-type':'application/x-www-form-urlencoded'},body});
+before(async()=>{for(const name of(await readdir(new URL('../migrations/',import.meta.url))).filter(n=>n.endsWith('.sql')).sort())await db.exec(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8'));await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));base=`http://127.0.0.1:${(server.address() as AddressInfo).port}`;});
+beforeEach(async()=>{id=randomUUID();token=randomToken();roles=[admin];resources={sourceName:'old-resources',forumName:'resources',tags:[{id:tag,name:'Blender'},{id:otherTag,name:'Other'}],requiresTag:true};messages=new Map();active=[];archives=[];sent=[];createFailure='none';failSql=null;lockBusy=false;unlockFailed=false;discarded=false;tx=false;reads=[];inspectHook=undefined;readHook=undefined;
+ await db.exec('TRUNCATE guild_settings CASCADE');await query('INSERT INTO guild_settings(guild_id) VALUES($1),($2)',[guild,other]);await query("INSERT INTO staff_roles(guild_id,role_id,access_level) VALUES($1,$2,'admin'),($1,$3,'moderator')",[guild,admin,mod]);await query("INSERT INTO dashboard_sessions(token_hash,guild_id,user_id,display_name,expires_at) VALUES($1,$2,$3,'Tester',NOW()+INTERVAL '1 hour')",[digest(token),guild,actor]);handler=createDashboardHandler({pool,guildId:guild,config:{origin:base,applicationId:bot,clientSecret:'fake',secure:false},isBotReady:()=>true,readMemberRoles:async()=>roles,resourceImportDependencies:deps});});
+after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));await db.close();});
+test('normalization merges tracking, fragments, http/www and YouTube aliases without merging different resources',()=>{
+ assert.equal(resourceKey('http://WWW.example.com/path/?utm_source=a&b=2&a=1#section'),'https://example.com/path?a=1&b=2');assert.equal(resourceKey('https://youtu.be/abcdefghijk?t=20'),resourceKey('https://www.youtube.com/watch?v=abcdefghijk&feature=shared'));
+ assert.notEqual(resourceKey('https://example.com/?id=1'),resourceKey('https://example.com/?id=2'));assert.notEqual(resourceKey('https://example.com/#/a'),resourceKey('https://example.com/#/b'));
+ for(const value of ['javascript:alert(1)','file:///a','https://u:p@example.com','garbage'])assert.equal(resourceKey(value),null);
+ assert.deepEqual(resourceUrls('[test](https://example.com/a_(b)). <https://example.com/a_(b)> https://example.org/?a=1&b=2!').map(x=>x.key),['https://example.com/a_(b)','https://example.org/?a=1&b=2']);
+});
+test('titles prefer the matching saved preview and tags use only existing forum tags',()=>{
+ const m=msg(1,'A Blender tutorial https://example.com/lesson',{embeds:[{url:'https://elsewhere.com',title:'Wrong'},{url:'https://example.com/lesson?utm_source=discord',title:'Blender geometry nodes tutorial'}]});const c=resourceCandidate(m,resourceUrls(m.content)[0]!,resources.tags);assert.equal(c.title,'Blender geometry nodes tutorial');assert.deepEqual(c.tags,[tag]);assert.equal(c.author_name,'Artist');assert.equal(c.source_text,m.content);
+ assert.deepEqual(suggestResourceTags('unclassified link',resources.tags),[otherTag]);assert.equal(suggestResourceTags('Blender Unity Unreal Maya Houdini tutorial plugin material',Array.from({length:8},(_,n)=>({id:String(n),name:['Blender','Unity','Unreal','Maya','Houdini','Tutorials','Plugins','Materials'][n]!}))).length,5);
+});
+test('scan reads the entire source in durable pages, ignores bots/webhooks, and never publishes a preview',async()=>{
+ messages.set(source,Array.from({length:205},(_,n)=>msg(n+1,`Blender https://example.com/${n}`)));messages.get(source)!.push(msg(999,'https://bot.example',{author:{id:bot,username:'bot',bot:true}}),msg(998,'https://webhook.example',{webhook_id:bot}));await scan();assert.equal((await run()).source_done,true);assert.equal(Number((await run()).scanned),207);assert.equal((await items()).length,205);assert.equal(sent.length,0);assert.equal(reads.filter(r=>r.channel===source).length,4);
+});
+test('one item per unique URL retains the earliest human contribution and all original context',async()=>{
+ messages.set(source,[msg(2,'Newer https://example.com/a?utm_source=b'),msg(1,'Original https://example.com/a and https://example.com/b')]);await scan();const all=await items();assert.equal(all.length,2);assert.ok(all.every(i=>i.source_message===msg(1,'').id));assert.ok(all.every(i=>i.source_text.includes('and https://example.com/b')));
+});
+test('existing active and archived forum posts and replies remove duplicates before review',async()=>{
+ active=[thread];archives=[{ids:['400000000000000004'],next:'2026-12-01T00:00:00Z',more:true},{ids:['400000000000000005'],next:'2026-11-01T00:00:00Z',more:false}];messages.set(source,[msg(1,'https://example.com/a https://example.com/b https://example.com/c')]);messages.set(thread,[msg(90,'a reply https://example.com/a',{channel_id:thread})]);messages.set('400000000000000005',[msg(80,'archived https://example.com/b',{channel_id:'400000000000000005'})]);await scan();assert.equal((await items()).filter(i=>i.status==='duplicate').length,2);assert.equal((await items()).filter(i=>i.status==='pending').length,1);
+});
+test('a saved scan resumes its cursor after a process restart',async()=>{
+ messages.set(source,Array.from({length:105},(_,n)=>msg(n+1,`https://example.com/${n}`)));await changeResourceImport(pool,input());while((await run()).phase!=='source')await tick();await tick();const cursor=(await run()).source_before;assert.ok(cursor);await tick();assert.equal(reads.at(-1)?.before,cursor);await tick();assert.equal((await items()).length,105);assert.equal((await run()).phase,'review');
+});
+test('malformed, cross-channel and non-advancing history pages pause without advancing progress',async()=>{
+ await changeResourceImport(pool,input());while((await run()).phase!=='source')await tick();messages.set(source,[msg(1,'https://example.com',{channel_id:forum})]);await tick();assert.equal((await run()).error,'BAD_PAGE');assert.equal((await run()).source_before,null);assert.equal((await items()).length,0);
+});
+test('non-advancing archive cursors cannot silently skip remaining forum history',async()=>{
+ archives=[{ids:[thread],next:'2026-12-01T00:00:00Z',more:true},{ids:[thread],next:'2026-12-01T00:00:00Z',more:true}];await changeResourceImport(pool,input());await tick();await tick();await tick();assert.equal((await run()).error,'BAD_PAGE');assert.equal((await run()).paused,true);
+});
+test('full access, current session and guild scope are enforced for every change',async()=>{
+ roles=[mod];await assert.rejects(changeResourceImport(pool,input()),/ADMIN_REQUIRED/);await query('INSERT INTO staff_access_grants(guild_id,user_id,granted_by) VALUES($1,$2,$2)',[guild,actor]);await changeResourceImport(pool,input());assert.ok(await run());await assert.rejects(changeResourceImport(pool,input({guildId:other,action:'pause',revision:1})),/SESSION_EXPIRED/);await query("UPDATE dashboard_sessions SET expires_at=NOW()-INTERVAL '1 minute'");await assert.rejects(change('pause'),/SESSION_EXPIRED/);
+});
+test('repeated starts open the same import rather than rescanning or posting twice',async()=>{
+ await changeResourceImport(pool,input());assert.equal(await changeResourceImport(pool,input({id:randomUUID()})),id);assert.equal((await query('SELECT * FROM resource_imports')).rows.length,1);assert.equal(sent.length,0);
+});
+test('audit failure rolls back scan allocation and durable page writes',async()=>{
+ failSql='RESOURCE_IMPORT_CHANGED';await assert.rejects(changeResourceImport(pool,input()));assert.equal((await query('SELECT * FROM resource_imports')).rows.length,0);failSql=null;await changeResourceImport(pool,input());while((await run()).phase!=='source')await tick();messages.set(source,[msg(1,'https://example.com')]);failSql='UPDATE resource_imports SET source_before';await tick();failSql=null;assert.equal((await items()).length,0);assert.equal((await run()).source_before,null);
+});
+test('staff can edit titles and existing tags, skip items, and reject stale or invented tags',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a'),msg(2,'https://example.com/b')]);await scan();const [a,b]=await items();await change('edit',{itemId:a!.id,itemRevision:1,title:'Blender guide',tags:[tag]});assert.equal((await items())[0]!.status,'approved');await assert.rejects(change('edit',{itemId:a!.id,itemRevision:1,title:'Stale',tags:[tag]}),/STALE/);await assert.rejects(change('edit',{itemId:b!.id,itemRevision:1,title:'Nope',tags:['600000000000000099']}),/ITEM/);await change('skip',{itemId:b!.id,itemRevision:1});assert.equal((await items())[1]!.status,'skipped');
+});
+test('publishing requires completed scanning and explicit confirmation',async()=>{
+ await changeResourceImport(pool,input());await assert.rejects(change('publish_all',{confirmation:'IMPORT'}),/SCANNING/);await change('pause');assert.equal(sent.length,0);await change('resume');while((await run()).phase!=='review')await tick();await assert.rejects(change('publish_all'),/CONFIRM/);
+});
+test('publishing refreshes forum duplicates and only sends approved resources',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a'),msg(2,'https://example.com/b')]);await scan();let a=(await items())[0]!;await change('edit',{itemId:a.id,itemRevision:1,title:'Reviewed title',tags:[tag]});await change('publish',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,1);assert.equal(sent[0]!.title,'Reviewed title');assert.equal((await items())[0]!.status,'sent');assert.equal((await items())[1]!.status,'pending');await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,2);assert.equal((await items()).filter(i=>i.status==='sent').length,2);
+});
+test('links added manually after preview are found by the required publication refresh',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();active=[thread];messages.set(thread,[msg(99,'https://example.com/a',{channel_id:thread})]);await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,0);assert.equal((await items())[0]!.status,'duplicate');
+});
+test('imported context containing several links does not hide another separately requested resource',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a and https://example.com/b')]);await scan();let a=(await items())[0]!;await change('edit',{itemId:a.id,itemRevision:1,title:'First',tags:[otherTag]});await change('publish',{confirmation:'IMPORT'});await finish();await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,2);
+});
+test('pause blocks dispatch and resume retains pending work',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();await change('pause');await tick();assert.equal(sent.length,0);await change('resume');await finish();assert.equal(sent.length,1);
+});
+test('late pause, staff revocation and changed tags block the external create',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();let called=0;inspectHook=async()=>{if(++called===2)await query('UPDATE resource_imports SET paused=TRUE WHERE guild_id=$1',[guild]);};await tick();assert.equal(sent.length,0);assert.equal((await items())[0]!.status,'failed');
+});
+test('dispatch audit failure makes no Discord request',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();failSql='RESOURCE_IMPORT_DISPATCH';await tick();failSql=null;assert.equal(sent.length,0);assert.equal((await items())[0]!.status,'approved');
+});
+test('lost create response pauses; full forum reconciliation finds the existing post without re-sending',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();createFailure='lost-after';await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,1);assert.equal((await items())[0]!.status,'unknown');await assert.rejects(change('resume'),/UNKNOWN/);createFailure='none';await change('refresh');await finish();assert.equal((await items())[0]!.status,'sent');assert.equal(sent.length,1);
+});
+test('uncertain requests that created nothing are never blindly repeated and can be explicitly skipped',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();createFailure='lost-before';await change('publish_all',{confirmation:'IMPORT'});await finish();await change('refresh');await finish();assert.equal((await items())[0]!.status,'unknown');assert.equal((await run()).paused,true);const a=(await items())[0]!;await change('skip',{itemId:a.id,itemRevision:a.revision});await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,1);assert.equal((await items())[0]!.status,'skipped');
+});
+test('outcome persistence failure leaves a durable claim and restart cannot duplicate the post',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();failSql='RESOURCE_IMPORT_RESULT';await tick();failSql=null;assert.equal(sent.length,1);assert.equal((await items())[0]!.status,'sending');await tick();assert.equal((await items())[0]!.status,'unknown');assert.equal(sent.length,1);await change('refresh');await finish();assert.equal((await items())[0]!.status,'sent');
+});
+test('definite permission failure stops the batch and can be reviewed before another approval',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a'),msg(2,'https://example.com/b')]);await scan();createFailure='denied';await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,1);assert.equal((await items())[0]!.status,'failed');assert.equal((await items())[1]!.status,'approved');
+});
+test('one worker owns the scan and failed unlock discards the database connection',async()=>{
+ await changeResourceImport(pool,input());lockBusy=true;await tick();assert.equal((await run()).active_listed,false);lockBusy=false;unlockFailed=true;await tick();assert.equal(discarded,true);
+});
+test('payload preserves attribution, original text and source link without mentions or unsafe title expansion',async()=>{
+ messages.set(source,[msg(1,'Original <@123456789012345678> @everyone https://example.com/a',{author:{id:human,username:'artist',global_name:'**Staff**'}})]);await scan();const item=(await items())[0]!;const p=resourcePost(item,source);assert.equal(p.body.message.content,item.url);assert.equal(p.body.message.embeds![0]!.description,item.source_text);assert.deepEqual(p.body.message.allowed_mentions,{parse:[],replied_user:false});assert.match(p.body.message.embeds![0]!.fields![1]!.value,new RegExp(source));assert.equal(p.body.message.embeds![0]!.footer!.text,importMarker(item.id));const long=resourcePost({...item,source_text:'x'.repeat(8000)},source);assert.equal(long.files[0]!.data.length,8000);assert.ok(long.body.message.embeds![0]!.description!.length<4096);
+});
+test('HTTP starts a scan but never publishes, and shows editable escaped previews',async()=>{
+ const response=await post();assert.equal(response.status,303);assert.equal(sent.length,0);messages.set(source,[msg(1,'<script>bad</script> https://example.com/a')]);while((await run()).phase!=='review')await tick();const html=await(await request('/resource-import?run='+id)).text();assert.match(html,/Resource preview/);assert.match(html,/Save and approve/);assert.match(html,/&lt;script&gt;bad/);assert.doesNotMatch(html,/<script>bad/);
+});
+test('HTTP rejects cross-origin, forged proofs, duplicate fields and normal Mods',async()=>{
+ assert.equal((await post(form(),'https://evil.example')).status,403);assert.equal((await post(form({csrf:'forged'}))).status,403);const p=form();p.append('source',forum);assert.equal((await post(p)).status,409);roles=[mod];assert.equal((await post()).status,403);assert.equal((await request()).status,200);assert.equal((await query('SELECT * FROM resource_imports')).rows.length,0);
+});
+test('HTTP item edits keep the submitted title on validation errors and cannot edit another import',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();const item=(await items())[0]!,r=await run();const p=form({revision:String(r.revision),item:item.id,item_revision:'1',csrf:formProof(token,`resource-import:${id}:${r.revision}:${item.id}:1`),action:'edit',title:'Unsaved title'});p.append('tags','600000000000000099');let response=await post(p);assert.equal(response.status,409);assert.match(await response.text(),/value="Unsaved title"/);assert.equal((await items())[0]!.title,item.title);
+});
+test('Discord adapter verifies channel guild/types and permissions, paginates, and creates only forum threads',async()=>{
+ const perms=new PermissionsBitField([PermissionFlagsBits.Administrator]);const src:any={id:source,guildId:guild,type:ChannelType.GuildText,name:'old',permissionsFor:()=>perms};const dst:any={id:forum,guildId:guild,type:ChannelType.GuildForum,name:'new',availableTags:resources.tags,flags:{has:()=>true},permissionsFor:()=>perms};const client:any={user:{id:bot},options:{intents:new IntentsBitField([GatewayIntentBits.MessageContent])},guilds:{fetch:async()=>({roles:{fetch:async()=>undefined},members:{fetchMe:async()=>({id:bot})},channels:{fetch:async(id:string)=>id===source?src:dst}})}};const calls:any[]=[];const rest:any={get:async(route:string,options:any)=>{calls.push({route,options});if(route.includes('threads/active'))return {threads:[{id:thread,guild_id:guild,parent_id:forum,type:11}]};if(route.includes('archived'))return {threads:[{id:thread,guild_id:guild,parent_id:forum,type:11,thread_metadata:{archive_timestamp:'2026-12-01T00:00:00Z'}}],has_more:false};if(route.endsWith('/messages'))return [];if(route.includes('/members/'))return {user:{id:actor},roles:[admin]};return {id:thread,guild_id:guild,parent_id:forum,type:11};},post:async(route:string,options:any)=>{calls.push({route,options});return {id:thread,guild_id:guild,parent_id:forum,type:11,message:{...options.body.message,channel_id:thread,author:{id:bot}}};}};const adapter=resourceImportDependencies(client,guild,'secret',rest);
+ assert.equal((await adapter.inspect(source,forum)).sourceName,'old');assert.deepEqual(await adapter.active(forum),[thread]);assert.equal((await adapter.archived(forum,null)).more,false);await adapter.messages(thread,msg(30,'').id,forum);assert.equal(calls.at(-1).options.query.get('before'),msg(30,'').id);messages.set(source,[msg(1,'https://example.com/a')]);await scan();await adapter.create(await run(),(await items())[0]!);assert.equal(calls.at(-1).route,`/channels/${forum}/threads`);assert.deepEqual(calls.at(-1).options.body.message.allowed_mentions.parse,[]);dst.guildId=other;await assert.rejects(adapter.inspect(source,forum),/CHANNELS/);dst.guildId=guild;dst.permissionsFor=()=>new PermissionsBitField();await assert.rejects(adapter.inspect(source,forum),/PERMISSIONS/);
+});
+test('worker respects readiness and drains a running scan during shutdown',async()=>{
+ await changeResourceImport(pool,input());let ready=false;const worker=startResourceImportWorker(pool,guild,deps,()=>ready);await new Promise(r=>setTimeout(r,2050));assert.equal((await run()).active_listed,false);ready=true;await new Promise(r=>setTimeout(r,2050));await worker.stop();assert.equal((await run()).active_listed,true);
+});
+test('a pause during a source read cannot commit an obsolete cursor or lose the page',async()=>{
+ await changeResourceImport(pool,input());while((await run()).phase!=='source')await tick();messages.set(source,[msg(1,'https://example.com/a')]);readHook=async()=>{readHook=undefined;await change('pause');};await tick();assert.equal((await run()).source_before,null);assert.equal((await items()).length,0);await change('resume');await tick();assert.equal((await items()).length,1);
+});
+test('a recheck during a forum read cannot overwrite its reset cursor',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();active=[thread];messages.set(thread,[msg(99,'https://example.com/b',{channel_id:thread})]);await change('refresh');while((await run()).phase!=='forum-messages')await tick();readHook=async()=>{readHook=undefined;await change('refresh');};await tick();assert.equal((await run()).phase,'forum-list');assert.equal((await query('SELECT before_id FROM resource_import_threads')).rows[0]!.before_id,null);
+});
+test('staff revocation immediately before publication makes no external request',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();let n=0;inspectHook=async()=>{if(++n===2)roles=[mod];};await tick();assert.equal(sent.length,0);assert.equal((await items())[0]!.status,'failed');assert.equal((await run()).error,'STAFF_REQUIRED');
+});
+test('removed tags identify the affected item and stop the batch before publishing',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await change('publish_all',{confirmation:'IMPORT'});while((await run()).phase!=='publishing')await tick();resources.tags=[];await tick();assert.equal(sent.length,0);assert.equal((await items())[0]!.error,'TAGS_CHANGED');assert.equal((await run()).paused,true);
+});
+test('long Unicode URLs use bounded hashed database identities',async()=>{
+ const url='https://example.com/'+ '字'.repeat(900);messages.set(source,[msg(1,url)]);await scan();const a=(await items())[0]!;assert.equal(a.url_key.length,64);assert.equal(a.url,url);
+});
+test('another active import cannot be resumed concurrently with this snapshot',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();await query("INSERT INTO resource_imports(guild_id,id,source_id,forum_id,actor_id) VALUES($1,$2,$3,$4,$5)",[guild,randomUUID(),'400000000000000090','400000000000000091',actor]);await assert.rejects(change('publish_all',{confirmation:'IMPORT'}),/BUSY/);assert.equal(sent.length,0);
+});
+test('known rate-limit rejection stops safely without marking a request as uncertain',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();createFailure='limited';await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal((await items())[0]!.status,'failed');assert.equal((await run()).error,'RATE_LIMIT');assert.equal((messages.get(thread)??[]).length,0);
+});
+test('all pictured tag names remain existing-only and support Substance 3D product names',()=>{
+ const names=['Blender','Unreal','Unity','Substance Designer','Substance Painter','Zbrush','3D Coat','Maya','Hardware','Models','Materials','Plugins','Tutorials','References','Workflow','Talks','Houdini','Article','Other'];
+ const tags=names.map((name,n)=>({id:String(n),name}));assert.deepEqual(suggestResourceTags('Adobe Substance 3D Designer',tags),['3']);assert.deepEqual(suggestResourceTags('Adobe Substance 3D Painter',tags),['4']);assert.deepEqual(suggestResourceTags('SideFX Houdini pipeline tutorial',tags),['16','12','14']);
+});
