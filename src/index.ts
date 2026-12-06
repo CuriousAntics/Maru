@@ -1,3 +1,5 @@
+import { actionLogDependencies } from './action-log-discord.js';
+import { startActionLogWorker } from './action-log.js';
 import { createStreamProviders } from './stream-providers.js';
 import { startStreamAlertWorker } from './stream-alerts.js';
 import { announcementDependencies } from './announcement-discord.js';
@@ -56,7 +58,7 @@ async function main(): Promise<void> {
     query_timeout: 5000,
   });
   const communityEvents = process.env.COMMUNITY_EVENTS_ENABLED === 'true';
-  const memberEvents = communityEvents || process.env.WELCOME_EVENTS_ENABLED === 'true';
+  const memberEvents = communityEvents || process.env.WELCOME_EVENTS_ENABLED === 'true' || process.env.ACTION_LOG_EVENTS_ENABLED === 'true';
   let communityConnected = false;
   const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent, ...(memberEvents ? [GatewayIntentBits.GuildMembers] : []), ...(communityEvents ? [GatewayIntentBits.GuildVoiceStates] : [])] });
   let stopping = false;
@@ -84,6 +86,7 @@ async function main(): Promise<void> {
   const announcementDeps = announcementDependencies(client, guildId, token);
   const streamAlertDeps = {discord: announcementDeps, providers: createStreamProviders({twitchClientId: process.env.TWITCH_CLIENT_ID, twitchClientSecret: process.env.TWITCH_CLIENT_SECRET, youtubeKey: process.env.YOUTUBE_API_KEY})};
   const welcomeDeps = welcomeDependencies(client, guildId, token, memberEvents);
+  const actionLogDeps = actionLogDependencies(client, guildId, token, memberEvents);
   const dashboard = createDashboardHandler({
     pool, guildId, config: webConfig,
     isBotReady: () => !stopping && client.isReady(),
@@ -94,6 +97,7 @@ async function main(): Promise<void> {
       return { id: message.id, channel_id: message.channel_id };
     },
     readLogChannels,
+    readActionLogResources: actionLogDeps.resources,
     streamAlertDependencies: streamAlertDeps,
     announcementDependencies: announcementDeps,
     readWelcomeResources: welcomeDeps.resources,
@@ -115,6 +119,7 @@ async function main(): Promise<void> {
       }
     },
   });
+  const actionLogWorker = startActionLogWorker(pool, guildId, actionLogDeps, () => !stopping && communityConnected && client.isReady());
   const streamAlertWorker = startStreamAlertWorker(pool, guildId, streamAlertDeps, () => !stopping && client.isReady());
   const announcementWorker = startAnnouncementWorker(pool, guildId, announcementDeps, () => !stopping && client.isReady());
   const welcomeWorker = startWelcomeWorker(pool, guildId, welcomeDeps, () => memberEvents && !stopping && client.isReady());
@@ -141,13 +146,14 @@ async function main(): Promise<void> {
     },
   });
   client.on(Events.VoiceStateUpdate, (_old, state) => { if (state.guild.id === guildId) communityWorker.voiceChanged(); });
-  client.on(Events.ShardDisconnect, () => { communityConnected = false; communityWorker.resetVoice(); });
-  client.on(Events.ShardReconnecting, () => { communityConnected = false; communityWorker.resetVoice(); });
+  client.on(Events.ShardDisconnect, () => { communityConnected = false; communityWorker.resetVoice(); actionLogWorker.reset(); });
+  client.on(Events.ShardReconnecting, () => { communityConnected = false; communityWorker.resetVoice(); actionLogWorker.reset(); });
   client.on(Events.ShardResume, () => { communityConnected = true; communityWorker.resetVoice(); });
-  client.on(Events.GuildUnavailable, (guild) => { if (guild.id === guildId) { communityConnected = false; communityWorker.resetVoice(); } });
+  client.on(Events.GuildUnavailable, (guild) => { if (guild.id === guildId) { communityConnected = false; communityWorker.resetVoice(); actionLogWorker.reset(); } });
   client.on(Events.GuildAvailable, (guild) => { if (guild.id === guildId) { communityConnected = true; communityWorker.resetVoice(); } });
   client.on(Events.Raw, (packet) => {
     if (stopping) return;
+    actionLogWorker.accept(packet);
     welcomeWorker.accept(packet);
     inlineCommandWorker.accept(packet);
     communityWorker.accept(packet);
@@ -177,7 +183,7 @@ async function main(): Promise<void> {
     stopping = true;
     const deadline = setTimeout(() => process.exit(exitCode || 1), 10000);
     deadline.unref();
-    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop()]);
+    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop(), actionLogWorker.stop()]);
     if (stoppedWorkers.some((result) => result.status === 'rejected')) console.error('An automation worker could not finish shutdown; review saved work after restart.');
     await client.destroy();
     await Promise.allSettled([
