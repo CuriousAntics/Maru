@@ -54,7 +54,7 @@ async function request(path='/community',init: RequestInit={}) { return fetch(ba
 function form(overrides: Record<string,string>={}) { return new URLSearchParams({ action: 'save',csrf: communityProof(token,1,'save'),revision: '1',tracking: 'true',roles: 'true',nomad,community,messages: '30',voice_minutes: '100',days: '30',excluded: ignored,afk,reason: 'Configure roles',...overrides }); }
 async function post(body=form(),headers: Record<string,string>={}) { return request('/community',{ method: 'POST',body,headers: { origin: base,'content-type': 'application/x-www-form-urlencoded',...headers } }); }
 before(async () => {
- for(const name of ['001_foundation.sql','002_dashboard_auth.sql','015_community_roles.sql']) await db.exec(await readFile(new URL(`../migrations/${name}`,import.meta.url),'utf8'));
+ for(const name of ['001_foundation.sql','002_dashboard_auth.sql','015_community_roles.sql','029_self_roles.sql']) await db.exec(await readFile(new URL(`../migrations/${name}`,import.meta.url),'utf8'));
  await new Promise<void>((resolve) => server.listen(0,'127.0.0.1',resolve)); base=`http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 beforeEach(async () => {

@@ -2,13 +2,23 @@ import type { IncomingMessage } from 'node:http';
 import type { Pool } from 'pg';
 import { readCommunitySettings, saveCommunitySettings, requestCommunityCapture, CommunityError } from './community-settings.js';
 import type { CommunityResources } from './community-settings.js';
+import {changeSelfRolePanel,selfRoleSection,selfRoleEditorScript} from './self-role-web.js';
+import type {RoleEditorState} from './self-role-web.js';
+import type {SelfRoleDependencies} from './self-roles.js';
 import { communityTotals } from './community-engine.js';
 import { layout } from './web-pages.js';
 import { communityProof, equal, escapeHtml as e, logoutProof } from './web-security.js';
 export async function handleCommunityPage(request: IncomingMessage,o: { pool: Pick<Pool,'query'|'connect'>; guildId: string; actorId: string; token: string; origin: string;
- access: 'admin'|'moderator'; readRoles: (id: string) => Promise<string[] | null>; readResources: () => Promise<CommunityResources> },v: { html: (status: number,render: (nonce: string) => string) => void; redirect: (url: string) => void }) {
+ access: 'admin'|'moderator'; readRoles: (id: string) => Promise<string[] | null>; readResources: () => Promise<CommunityResources>;selfRoles?:SelfRoleDependencies },v: { html: (status: number,render: (nonce: string) => string) => void; redirect: (url: string) => void }) {
  let error: string | undefined,status=200;
- if(request.method==='POST') try {
+ let roleState:RoleEditorState|undefined;
+ const rolePost=new URL(request.url??'/community',o.origin).pathname==='/community/self-roles';
+ if(request.method==='POST'&&rolePost){
+  if(!o.selfRoles)roleState={status:503,error:'Self-assign role posts are temporarily unavailable.'};
+  else{const result=await changeSelfRolePanel(request,{...o,deps:o.selfRoles});if(result.redirect){v.redirect(result.redirect);return;}roleState=result;}
+  status=roleState.status;
+ }
+ if(request.method==='POST'&&!rolePost) try {
  if(o.access!=='admin') throw new CommunityError('ADMIN_REQUIRED');
  if(request.headers.origin!==o.origin || request.headers['content-type']?.split(';')[0]?.trim()!=='application/x-www-form-urlencoded') throw new CommunityError('REQUEST_REJECTED');
  let body=''; for await(const chunk of request) { body+=String(chunk); if(Buffer.byteLength(body)>16384) throw new CommunityError('INVALID_INPUT'); }
@@ -27,7 +37,7 @@ export async function handleCommunityPage(request: IncomingMessage,o: { pool: Pi
  } catch(err) {
  if(!(err instanceof CommunityError)) throw err;
  status=['ADMIN_REQUIRED','SESSION_EXPIRED','REQUEST_REJECTED'].includes(err.code)?403:409;
- error=({ ADMIN_REQUIRED: 'Current Admin access is required.',SESSION_EXPIRED: 'Sign in again before saving.',REQUEST_REJECTED: 'Reload this page and use its own form.',STALE_SETTINGS: 'Settings changed. Reload before saving.',EVENTS_DISABLED: 'Community event intake is disabled. Follow the documented Discord intent setup before enabling it.',INVALID_ROLES: 'Choose two distinct member roles below Maru, without staff permissions or integration management.',INVALID_CHANNELS: 'Choose available channels in this server.',INVALID_INPUT: 'Use the current form, valid limits, and distinct channel selections.',INVALID_REASON: 'Enter a reason from 1 to 500 characters.',CAPTURE_BUSY: 'A capture is already pending or running.' } as Record<string,string>)[err.code] ?? 'The change could not be saved.';
+ error=({ ADMIN_REQUIRED: 'Current Admin access is required.',SESSION_EXPIRED: 'Sign in again before saving.',REQUEST_REJECTED: 'Reload this page and use its own form.',STALE_SETTINGS: 'Settings changed. Reload before saving.',EVENTS_DISABLED: 'Community event intake is disabled. Follow the documented Discord intent setup before enabling it.',INVALID_ROLES: 'Choose two distinct member roles below Maru, without staff permissions, integration management, or use in self-assign role posts.',INVALID_CHANNELS: 'Choose available channels in this server.',INVALID_INPUT: 'Use the current form, valid limits, and distinct channel selections.',INVALID_REASON: 'Enter a reason from 1 to 500 characters.',CAPTURE_BUSY: 'A capture is already pending or running.' } as Record<string,string>)[err.code] ?? 'The change could not be saved.';
  }
  const s=await readCommunitySettings(o.pool,o.guildId),res=await o.readResources();
  const capture=(await o.pool.query<{ status: string; captured: number }>('SELECT status,captured FROM community_capture WHERE guild_id=$1',[o.guildId])).rows[0];
@@ -43,8 +53,9 @@ export async function handleCommunityPage(request: IncomingMessage,o: { pool: Pi
  const toggle=(name: string,on: boolean) => `<select id="cr-${name}" name="${name}"><option value="false"${on?'':' selected'}>Off</option><option value="true"${on?' selected':''}>On</option></select>`;
  const roles=(name: string,id: string | null) => `<select id="cr-${name}" name="${name}"><option value="">Not selected</option>${res.roles.map((r) => `<option value="${e(r.id)}"${r.id===id?' selected':''}>${e(r.name)}${r.usable?'':' (unavailable or staff permissions)'}</option>`).join('')}${id && !res.roles.some((r) => r.id===id)?`<option value="${e(id)}" selected>Unavailable role ${e(id)}</option>`:''}</select>`;
  const channels=(name: string,list: { id: string; name: string }[],selected: string[]) => `<select id="cr-${name}" name="${name}" multiple size="6">${list.map((c) => `<option value="${e(c.id)}"${selected.includes(c.id)?' selected':''}>#${e(c.name)}</option>`).join('')}${selected.filter((id) => !list.some((c) => c.id===id)).map((id) => `<option value="${e(id)}" selected>Unavailable channel ${e(id)}</option>`).join('')}</select>`;
+ const selfRoles=await selfRoleSection(new URL(request.url??'/community',o.origin),{pool:o.pool,guildId:o.guildId,token:o.token,access:o.access,deps:o.selfRoles},roleState);
  v.html(status,(nonce) => layout('Community roles',`<div class="hero"><div class="eyebrow">Membership and engagement</div><h1>Community roles</h1><p>Nomad on joining. Community after either message or voice activity qualifies. Community is permanent and restored on return; Maru adds Community before removing Nomad.</p></div>
- ${error?`<div class="notice">${e(error)}</div>`:''}<div class="notice">Event intake: ${res.eventsReady?'available':'disabled in deployment settings'} · Tracking: ${s.tracking_enabled?'On':'Off'} · Role changes: ${s.roles_enabled?'On':'Off'}. Offline time is not counted.</div>
+ ${selfRoles}${error?`<div class="notice">${e(error)}</div>`:''}<div class="notice">Event intake: ${res.eventsReady?'available':'disabled in deployment settings'} · Tracking: ${s.tracking_enabled?'On':'Off'} · Role changes: ${s.roles_enabled?'On':'Off'}. Offline time is not counted.</div>
  <section class="card"><form method="post" action="/community"><input type="hidden" name="action" value="save"><input type="hidden" name="csrf" value="${e(communityProof(o.token,s.revision,'save'))}"><input type="hidden" name="revision" value="${s.revision}"><fieldset${o.access==='admin'?'':' disabled'}><legend>Role and activity settings</legend>
  <label for="cr-tracking">Activity tracking</label>${toggle('tracking',s.tracking_enabled)}<label for="cr-roles">Automatic role changes</label>${toggle('roles',s.roles_enabled)}
  <label for="cr-nomad">Nomad role</label>${roles('nomad',s.nomad_role_id)}<label for="cr-community">Community role</label>${roles('community',s.community_role_id)}
@@ -60,5 +71,5 @@ export async function handleCommunityPage(request: IncomingMessage,o: { pool: Pi
  ${o.access==='admin'?`<form method="post" action="/community"><input type="hidden" name="action" value="capture"><input type="hidden" name="revision" value="${s.revision}"><input type="hidden" name="csrf" value="${e(communityProof(o.token,s.revision,'capture'))}"><label for="cr-capture-reason">Reason for capturing current holders</label><input id="cr-capture-reason" name="reason" required maxlength="500"><button>Capture current Community holders</button></form>`:''}</section>
  <section class="card"><h2>Member progress</h2><form method="get" action="/community"><label for="cr-member">Discord member ID</label><input id="cr-member" name="member" value="${e(memberId)}" pattern="[0-9]{17,20}" required><button>Look up progress</button></form>${progress}</section>
  <h2>Recently earned</h2><div class="table-wrap"><table><thead><tr><th>Member</th><th>Source</th><th>Earned UTC</th></tr></thead><tbody>${members.map((m) => `<tr><td>${e(m.user_id)}</td><td>${e(m.earned_source)}</td><td>${e(new Date(m.earned_at).toISOString())}</td></tr>`).join('') || '<tr><td colspan="3">No permanent eligibility recorded.</td></tr>'}</tbody></table></div>
- <h2>Recent role work</h2><div class="table-wrap"><table><thead><tr><th>Member</th><th>Result</th></tr></thead><tbody>${jobs.map((j) => `<tr><td>${e(j.user_id)}</td><td>${e(j.note)}</td></tr>`).join('') || '<tr><td colspan="2">No role work recorded.</td></tr>'}</tbody></table></div>`,nonce,logoutProof(o.token)));
+ <h2>Recent role work</h2><div class="table-wrap"><table><thead><tr><th>Member</th><th>Result</th></tr></thead><tbody>${jobs.map((j) => `<tr><td>${e(j.user_id)}</td><td>${e(j.note)}</td></tr>`).join('') || '<tr><td colspan="2">No role work recorded.</td></tr>'}</tbody></table></div>`,nonce,logoutProof(o.token)).replace('</body>',`<script nonce="${nonce}">${selfRoleEditorScript}</script></body>`));
 }

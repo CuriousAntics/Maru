@@ -1,4 +1,6 @@
 import { actionLogDependencies } from './action-log-discord.js';
+import {selfRoleDependencies,handleSelfRoleButton} from './self-role-discord.js';
+import {startSelfRoleWorker} from './self-roles.js';
 import { startActionLogWorker } from './action-log.js';
 import { createStreamProviders } from './stream-providers.js';
 import { startStreamAlertWorker } from './stream-alerts.js';
@@ -87,6 +89,7 @@ async function main(): Promise<void> {
   const streamAlertDeps = {discord: announcementDeps, providers: createStreamProviders({twitchClientId: process.env.TWITCH_CLIENT_ID, twitchClientSecret: process.env.TWITCH_CLIENT_SECRET, youtubeKey: process.env.YOUTUBE_API_KEY})};
   const welcomeDeps = welcomeDependencies(client, guildId, token, memberEvents);
   const actionLogDeps = actionLogDependencies(client, guildId, token, memberEvents);
+  const selfRoleDeps = selfRoleDependencies(client,guildId,token);
   const dashboard = createDashboardHandler({
     pool, guildId, config: webConfig,
     isBotReady: () => !stopping && client.isReady(),
@@ -106,6 +109,7 @@ async function main(): Promise<void> {
     raidDependencies: raidDeps,
     scamFeedStatus: scamFeed.status,
     readCommunityResources: communityResources(client, guildId, communityEvents),
+    selfRoleDependencies: selfRoleDeps,
     readHoneypotResources: honeypotResources(client, guildId),
     readAutoModResources: autoModResources(client, guildId),
     readStarboardResources: starboardResources(client, guildId),
@@ -120,6 +124,7 @@ async function main(): Promise<void> {
     },
   });
   const actionLogWorker = startActionLogWorker(pool, guildId, actionLogDeps, () => !stopping && communityConnected && client.isReady());
+  const selfRoleWorker = startSelfRoleWorker(pool,guildId,selfRoleDeps,()=>!stopping&&client.isReady());
   const streamAlertWorker = startStreamAlertWorker(pool, guildId, streamAlertDeps, () => !stopping && client.isReady());
   const announcementWorker = startAnnouncementWorker(pool, guildId, announcementDeps, () => !stopping && client.isReady());
   const welcomeWorker = startWelcomeWorker(pool, guildId, welcomeDeps, () => memberEvents && !stopping && client.isReady());
@@ -183,7 +188,7 @@ async function main(): Promise<void> {
     stopping = true;
     const deadline = setTimeout(() => process.exit(exitCode || 1), 10000);
     deadline.unref();
-    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop(), actionLogWorker.stop()]);
+    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop(), actionLogWorker.stop(), selfRoleWorker.stop()]);
     if (stoppedWorkers.some((result) => result.status === 'rejected')) console.error('An automation worker could not finish shutdown; review saved work after restart.');
     await client.destroy();
     await Promise.allSettled([
@@ -198,6 +203,8 @@ async function main(): Promise<void> {
   client.once(Events.ClientReady, () => { communityConnected = true; communityWorker.resetVoice(); console.log('Maru is connected to Discord.'); });
   client.on(Events.InteractionCreate, async (interaction) => {
     if (stopping) return;
+    try{if(await handleSelfRoleButton(interaction,pool,guildId,selfRoleDeps))return;}
+    catch{console.error('Self-role interaction could not be acknowledged.');return;}
     try { if (await handleFormInteraction(interaction, pool, guildId)) return; }
     catch { console.error('Form interaction could not be acknowledged.'); return; }
     if (!interaction.isChatInputCommand()) return;
