@@ -1,4 +1,5 @@
 import type {Pool,PoolClient} from 'pg';
+import type {ResourceLinkCheck} from './resource-link-check.js';
 import type {APIMessage} from 'discord.js';
 import {postId,postUuid,postTx,postLock,postAudit} from './announcements.js';
 import type {PostStaff} from './announcements.js';
@@ -9,7 +10,7 @@ import {resourceUrls,resourceCandidate} from './resource-links.js';
 import type {ResourceItem,ResourceTag} from './resource-links.js';
 export type ResourceImport={guild_id:string;id:string;source_id:string;forum_id:string;actor_id:string;phase:string;paused:boolean;publishing:boolean;source_done:boolean;active_listed:boolean;archive_before:string|null;source_before:string|null;revision:number;scanned:string;error:string|null};
 export type ImportResources={sourceName:string;forumName:string;tags:ResourceTag[];requiresTag:boolean};
-export type ResourceDependencies={botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
+export type ResourceDependencies={checkLink:(url:string)=>Promise<ResourceLinkCheck>;botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
 export class ResourceImportError extends Error{constructor(public readonly code:string){super(code);}}
 export const defaultResourceSource='208859247453143040',defaultResourceForum='1562145750744432700';
 export function validResourceTags(tags:string[],r:ImportResources){return Array.isArray(tags)&&tags.length<=5&&new Set(tags).size===tags.length&&tags.every(t=>postId(t)&&r.tags.some(tag=>tag.id===t))&&(!r.requiresTag||tags.length>0);}
@@ -127,6 +128,19 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
     const item=(await pool.query<ResourceItem>("SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='approved' ORDER BY source_message::numeric,id LIMIT 1",[guild,run.id])).rows[0];
     if(!item){await pool.query("UPDATE resource_imports SET phase='completed',publishing=FALSE,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$3 AND NOT paused AND phase='publishing'",[guild,run.id,run.revision]);return;}
     if(!validResourceTags(item.tags,r)){await pool.query("UPDATE resource_import_items SET status='failed',error='TAGS_CHANGED' WHERE guild_id=$1 AND id=$2",[guild,item.id]);throw new ResourceImportError('TAGS_CHANGED');}
+    // Existing approvals (including an import resumed after deployment) must pass
+    // a fresh check. Network work stays outside the transaction and sending claim.
+    let check:ResourceLinkCheck;
+    try{check=await deps.checkLink(item.url);}catch{check={state:'review',reason:'NETWORK_OR_TLS',httpStatus:null};}
+    if(!check||!['working','broken','review'].includes(check.state)||check.state==='working'&&!(Number.isInteger(check.httpStatus)&&Number(check.httpStatus)>=200&&Number(check.httpStatus)<300))check={state:'review',reason:'INVALID_CHECK',httpStatus:null};
+    const allowed=await postTx(pool,async db=>{
+     if(!await scanIsCurrent(db,run))return false;
+     const updated=await db.query(`UPDATE resource_import_items SET link_state=$5,link_reason=$6,link_http_status=$7,link_checked_at=NOW(),status=$8,error=$9,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND revision=$4 AND status='approved'`,[guild,run.id,item.id,item.revision,check.state,/^[A-Z0-9_]{1,40}$/.test(check.reason)?check.reason:'INVALID_CHECK',Number.isInteger(check.httpStatus)&&Number(check.httpStatus)>=100&&Number(check.httpStatus)<=599?check.httpStatus:null,check.state==='working'?'approved':check.state==='broken'?'skipped':'failed',check.state==='working'?null:check.state==='broken'?'LINK_BROKEN':'LINK_REVIEW']);
+     if(!updated.rowCount)return false;
+     await db.query("UPDATE resource_imports SET next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2",[guild,run.id]);
+     await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_LINK_CHECK',{import_id:run.id,item_id:item.id,state:check.state});
+     return check.state==='working';
+    });if(!allowed)return;
     let claimed=false;
     await postTx(pool,async db=>{await postLock(db,guild);const current=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,run.id])).rows[0];if(!current||current.paused||current.revision!==run.revision||current.phase!=='publishing')return;
      const freshRoles=await deps.readRoles(run.actor_id);if(!freshRoles||await getStaffAccess(db,guild,run.actor_id,freshRoles)!=='admin')throw new ResourceImportError('STAFF_REQUIRED');

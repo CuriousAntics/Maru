@@ -151,3 +151,55 @@ results persist in PostgreSQL. Existing audit events record staff actions and
 dispatch/results using IDs, without duplicating source message text in the
 audit trail. Keep the import records after completion to retain deduplication
 and avoid repeating a migration accidentally.
+
+## Link availability before publication
+
+Every approved resource receives a fresh availability check immediately before
+Maru claims and creates its forum post. This also applies to approvals saved
+before this update. Paused imports stay paused; previously sent posts, original
+messages, scan cursors, titles, tags, and duplicate records are preserved.
+
+- A successful HTTP 2xx response allows publication. Public redirects are followed
+  for up to five hops; the original resource URL is retained in the forum post.
+- HTTP 404/410 automatically marks the resource **skipped — broken link**,
+  without staff review. YouTube video links also require
+  a successful public oEmbed response, since a watch page can return 200 for an
+  unavailable video. This uses no YouTube API key or extra credentials.
+- Access restrictions (including 401/403), rate limits, server errors, DNS/TLS
+  errors, timeouts, and unsafe destinations are **held for review**. They are not
+  declared permanently dead and are not posted.
+- Broken resources use the existing `skipped` status, are excluded from **Needs
+  review**, and count under `skipped` in progress. Their reason and check time
+  remain available under **All results**. Uncertain links use `failed`, remain
+  under **Needs review**, and display their reason, HTTP status when available,
+  and check time. No action is required for automatically skipped broken links.
+- Other approved links continue. A `completed` batch may therefore still contain
+  held or broken items. **Approve remaining suggestions and publish** approves
+  only `pending` items and cannot bypass a failed link check.
+- To retry a held item, inspect it manually, use **Save and approve**, and then
+  **Publish approved posts**. Every retry checks again; approval never overrides
+  availability. Use **Skip** to exclude it permanently from publication.
+
+The check is a lightweight public HTTP request. It cannot guarantee that a page
+still contains the intended resource, detect every “not found” page returning
+HTTP 200, or prove that a download or JavaScript application works. A site may
+work in your signed-in browser while blocking Maru; that result remains held.
+Checks send no Discord token, user cookies, authorization headers, or referrer.
+They read response headers and close the connection without downloading a file
+or executing page content. A total 12-second deadline includes DNS and redirects.
+Only standard public HTTP/HTTPS destinations are permitted; private/reserved
+addresses and ports are blocked at every hop, and DNS results are pinned to the
+connection to prevent redirect or DNS rebinding access to internal services.
+
+### Resume an existing paused import (including a partly published batch)
+
+1. Keep the import paused while applying this update and migration
+   `033_resource_link_checks.sql` and deploying the new code.
+2. Open the same server and saved import. Verify the previous sent count and
+   paused state. Do not start over or delete its database records.
+3. Click **Resume** if it was paused during publication. Remaining approvals are
+   checked as they are processed; sent items are neither rechecked nor resent.
+4. Use **Refresh progress**. Broken links are skipped automatically. Inspect `failed` items
+   in **Needs review** only for uncertain checks. Resuming does not reapprove these items automatically.
+5. Review any held links and retry or skip them as described above. This feature
+   does not edit or delete posts sent before the update.

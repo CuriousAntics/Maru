@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {digest} from './web-security.js';
 import type {APIMessage,RESTPostAPIGuildForumThreadsJSONBody} from 'discord.js';
 export type ResourceTag={id:string;name:string;moderated?:boolean};
-export type ResourceItem={id:string;guild_id:string;import_id:string;url_key:string;url:string;source_message:string;author_name:string;author_username:string;author_id:string;source_text:string;source_date:string;title:string;tags:string[];revision:number;status:string;thread_id:string|null;error:string|null};
+export type ResourceItem={id:string;guild_id:string;import_id:string;url_key:string;url:string;source_message:string;author_name:string;author_username:string;author_id:string;source_text:string;source_date:string;title:string;tags:string[];revision:number;status:string;thread_id:string|null;error:string|null;link_state?:string;link_reason?:string|null;link_http_status?:number|null;link_checked_at?:Date|string|null};
 export function resourceKey(value:string):string|null{
  try{
   const u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||value.length>2000)return null;

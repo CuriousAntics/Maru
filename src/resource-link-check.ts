@@ -1,0 +1,72 @@
+import {lookup} from 'node:dns/promises';
+import {BlockList,isIP} from 'node:net';
+import {request as httpRequest} from 'node:http';
+import {request as httpsRequest} from 'node:https';
+import {resourceKey} from './resource-links.js';
+
+export type ResourceLinkCheck={state:'working'|'broken'|'review';reason:string;httpStatus:number|null};
+type Address={address:string;family:number};
+type Headers={status:number;location?:string};
+type CheckOptions={resolve?:(host:string)=>Promise<Address[]>;request?:(url:URL,address:Address,signal:AbortSignal)=>Promise<Headers>;timeoutMs?:number};
+const blocked=new BlockList();
+for(const [address,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',4],['240.0.0.0',4]] as const)blocked.addSubnet(address,prefix,'ipv4');
+const globalV6=new BlockList();globalV6.addSubnet('2000::',3,'ipv6');
+for(const [address,prefix] of [['2001::',23],['2001:db8::',32],['2002::',16],['3fff::',20]] as const)blocked.addSubnet(address,prefix,'ipv6');
+export function publicResourceAddress(address:string){const family=isIP(address);return family===4?!blocked.check(address,'ipv4'):family===6&&globalV6.check(address,'ipv6')&&!blocked.check(address,'ipv6');}
+function target(value:string){
+ const u=new URL(value);u.hash='';const host=u.hostname.replace(/^\[|\]$/g,'').toLowerCase().replace(/\.$/,'');
+ if(value.length>2000||!['http:','https:'].includes(u.protocol)||u.username||u.password||u.port||!host||!isIP(host)&&(!host.includes('.')||/(?:^|\.)(?:localhost|local|internal|invalid|test|example)$/.test(host)))throw Error('UNSAFE_TARGET');
+ if(isIP(host)&&!publicResourceAddress(host))throw Error('UNSAFE_TARGET');return u;
+}
+// Connect to the validated address, retaining the original hostname for Host and TLS verification.
+// Read headers only and immediately close the response: no files, scripts or cookies are downloaded.
+export function requestResourceHeaders(url:URL,address:Address,signal:AbortSignal):Promise<Headers>{
+ return new Promise((resolve,reject)=>{
+  const req=(url.protocol==='https:'?httpsRequest:httpRequest)(url,{method:'GET',agent:false,signal,maxHeaderSize:16384,headers:{'user-agent':'Maru-Resource-Link-Check/1.0',accept:'*/*','accept-encoding':'identity'},lookup:(_host,options,callback)=>{
+   if(options.all)callback(null,[{address:address.address,family:address.family}]);else callback(null,address.address,address.family);
+  }},res=>{res.on('error',()=>{});resolve({status:res.statusCode??0,location:res.headers.location});res.destroy();});
+  req.on('error',reject);req.end();
+ });
+}
+const result=(state:ResourceLinkCheck['state'],reason:string,httpStatus:number|null=null):ResourceLinkCheck=>({state,reason,httpStatus});
+export function createResourceLinkChecker(options:CheckOptions={}){
+ const resolve=options.resolve??(host=>lookup(host,{all:true,verbatim:true})),request=options.request??requestResourceHeaders;
+ return async(value:string):Promise<ResourceLinkCheck>=>{
+  const controller=new AbortController(),signal=controller.signal;
+  const timer=setTimeout(()=>controller.abort(),options.timeoutMs??12000);
+  // Bound DNS as well as HTTP; DNS itself has no AbortSignal API.
+  const bounded=<T>(work:()=>Promise<T>)=>new Promise<T>((yes,no)=>{
+   const abort=()=>no(Error('TIMEOUT'));if(signal.aborted){abort();return;}signal.addEventListener('abort',abort,{once:true});
+   Promise.resolve().then(work).then(yes,no).finally(()=>signal.removeEventListener('abort',abort));
+  });
+  try{
+   async function probe(start:string):Promise<ResourceLinkCheck>{
+    let url=target(start);const seen=new Set<string>();
+    for(let n=0;n<=5;n++){
+     if(seen.has(url.href))return result('review','REDIRECT_LOOP');seen.add(url.href);
+     const host=url.hostname.replace(/^\[|\]$/g,''),literal=isIP(host);
+     const addresses=literal?[{address:host,family:literal}]:await bounded(()=>resolve(host));
+     if(!addresses.length||addresses.length>32||addresses.some(a=>a.family!==isIP(a.address)||!publicResourceAddress(a.address)))return result('review','UNSAFE_TARGET');
+     const address=addresses.find(a=>a.family===4)??addresses[0]!;
+     const headers=await bounded(()=>request(url,address,signal));
+     if([301,302,303,307,308].includes(headers.status)){
+      if(!headers.location||n===5)return result('review','REDIRECT_LIMIT',headers.status);
+      const next=target(new URL(headers.location,url).href);if(url.protocol==='https:'&&next.protocol==='http:')return result('review','UNSAFE_TARGET');url=next;continue;
+     }
+     if(headers.status===404||headers.status===410)return result('broken','HTTP_'+headers.status,headers.status);
+     if(headers.status>=200&&headers.status<300)return result('working','HTTP_OK',headers.status);
+     return result('review','HTTP_RESTRICTED_OR_ERROR',headers.status||null);
+    }
+    return result('review','REDIRECT_LIMIT');
+   }
+   const page=await probe(value);if(page.state!=='working')return page;
+   // A removed/private YouTube video commonly returns HTTP 200 on its watch page.
+   // Its public oEmbed endpoint also has to succeed before that video may be imported.
+   const key=resourceKey(value),video=key&&/^https:\/\/youtube\.com\/watch\?v=([\w-]{11})$/.exec(key);
+   if(video){const metadata=await probe('https://www.youtube.com/oembed?format=json&url='+encodeURIComponent(key!));if(metadata.state!=='working')return {...metadata,reason:metadata.state==='broken'?'YOUTUBE_UNAVAILABLE':metadata.reason};}
+   return page;
+  }catch(error){return result('review',signal.aborted?'TIMEOUT':error instanceof Error&&error.message==='UNSAFE_TARGET'?'UNSAFE_TARGET':'NETWORK_OR_TLS');}
+  finally{clearTimeout(timer);controller.abort();}
+ };
+}
+export const checkResourceLink=createResourceLinkChecker();
