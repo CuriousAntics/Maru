@@ -3,13 +3,14 @@ import type { APIMessage, Client } from 'discord.js';
 import type { ChatClearDependencies, ClearMessage } from './chat-clear-engine.js';
 import type { ChatClearResources } from './chat-clear-settings.js';
 const needed = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages, PermissionFlagsBits.SendMessages];
+const supported = (type: ChannelType) => type === ChannelType.GuildText || type === ChannelType.GuildAnnouncement || type === ChannelType.GuildVoice;
 export function chatClearResources(client: Client, guildId: string): () => Promise<ChatClearResources> {
   return async () => {
     const guild = await client.guilds.fetch({ guild: guildId, force: true });
     await guild.roles.fetch();
     const me = await guild.members.fetchMe({ force: true }), channels = await guild.channels.fetch();
-    return { channels: [...channels.values()].flatMap(c => c?.type === ChannelType.GuildVoice
-      ? [{ id: c.id, name: c.name, usable: c.permissionsFor(me).has(needed) }] : []) };
+    return { channels: [...channels.values()].flatMap(c => c && c.guildId === guildId && supported(c.type)
+      ? [{ id: c.id, name: `${c.name} (${c.type === ChannelType.GuildVoice ? 'voice chat' : c.type === ChannelType.GuildAnnouncement ? 'announcement' : 'text'})`, usable: c.permissionsFor(me).has(needed) }] : []) };
   };
 }
 function message(value: unknown, channelId: string): ClearMessage {
@@ -26,7 +27,7 @@ export function chatClearDependencies(client: Client, guildId: string, token: st
     canClear: async id => {
       const guild = await client.guilds.fetch({ guild: guildId, force: true }); await guild.roles.fetch();
       const me = await guild.members.fetchMe({ force: true }), channel = await guild.channels.fetch(id, { force: true });
-      return !!channel && channel.guildId === guildId && channel.type === ChannelType.GuildVoice && channel.permissionsFor(me).has(needed);
+      return !!channel && channel.guildId === guildId && supported(channel.type) && channel.permissionsFor(me).has(needed);
     },
     list: async (channel, before) => {
       const result = await rest.get(Routes.channelMessages(channel), { query: new URLSearchParams({ before, limit: '100' }), signal: AbortSignal.timeout(15000) });
@@ -46,7 +47,7 @@ export function chatClearDependencies(client: Client, guildId: string, token: st
     notify: async (channel, seconds) => {
       const label = seconds === 300 ? '5 minutes' : seconds === 60 ? '1 minute' : '10 seconds';
       const m = await rest.post(Routes.channelMessages(channel), { body: {
-        content: `This voice channel’s text chat will be cleared in about ${label}. Pinned messages will be kept.`,
+        content: `This channel’s messages will be cleared in about ${label}. Pinned messages will be kept.`,
         allowed_mentions: { parse: [] },
       }, signal: AbortSignal.timeout(15000) }) as APIMessage;
       if (m.channel_id !== channel || !/^\d{17,20}$/.test(m.id)) throw new Error('INVALID_NOTICE_RESPONSE');

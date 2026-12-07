@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { readChatClearSettings } from './chat-clear-settings.js';
+import type {ChatClearSettings} from './chat-clear-settings.js';
 
 export type ClearMessage = { id: string; pinned: boolean; type: number };
 export type ChatClearDependencies = {
@@ -11,7 +12,7 @@ export type ChatClearDependencies = {
   notify: (channelId: string, secondsBefore: number) => Promise<string>;
 };
 export type ChatClearRun = {
-  run_id: string; guild_id: string; channel_id: string; revision: number; cutoff_id: string; cursor_id: string;
+  run_id: string; guild_id: string; schedule_id:string; channel_id: string; revision: number; cutoff_id: string; cursor_id: string;
   status: string; removed_or_absent: number; preserved: number; note: string;
   started_at: Date | string; finished_at: Date | string | null; retry_at: Date | string;
 };
@@ -25,11 +26,12 @@ export async function processChatClear(pool: Pick<Pool, 'connect'>, guildId: str
   const db = await pool.connect(); let discard = false;
   try {
     await db.query('BEGIN');
-    if (!(await db.query('SELECT 1 FROM chat_clear_settings WHERE guild_id=$1 FOR UPDATE SKIP LOCKED', [guildId])).rowCount) {
-      await db.query('COMMIT'); return false;
-    }
-    const settings = await readChatClearSettings(db, guildId);
-    let run = (await db.query<ChatClearRun>("SELECT * FROM chat_clear_runs WHERE guild_id=$1 AND status='running'", [guildId])).rows[0];
+    const settings=(await db.query<ChatClearSettings>(`SELECT s.* FROM chat_clear_settings s WHERE s.guild_id=$1 AND NOT s.deleted
+      AND ((s.enabled AND s.next_run_at<=$2) OR EXISTS(SELECT 1 FROM chat_clear_runs r WHERE r.guild_id=s.guild_id AND r.schedule_id=s.id AND r.status='running'))
+      ORDER BY s.last_work_at,s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`,[guildId,new Date(now+300000)])).rows[0];
+    if(!settings){await db.query('COMMIT');return false;}
+    await db.query('UPDATE chat_clear_settings SET last_work_at=NOW() WHERE guild_id=$1 AND id=$2',[guildId,settings.id]);
+    let run=(await db.query<ChatClearRun>("SELECT * FROM chat_clear_runs WHERE guild_id=$1 AND schedule_id=$2 AND status='running'",[guildId,settings.id])).rows[0];
     if (run && (!settings.enabled || run.revision !== settings.revision || run.channel_id !== settings.channel_id)) {
       await db.query("UPDATE chat_clear_runs SET status='cancelled',finished_at=NOW(),note='Schedule changed or disabled' WHERE run_id=$1", [run.run_id]);
       await db.query('COMMIT'); return true;
@@ -39,8 +41,8 @@ export async function processChatClear(pool: Pick<Pool, 'connect'>, guildId: str
       if (!settings.next_run_at) { await db.query('COMMIT'); return false; }
       let due = new Date(settings.next_run_at).getTime();
       const notices = (await db.query<{ seconds_before: number; status: string }>(
-        'SELECT seconds_before,status FROM chat_clear_notices WHERE guild_id=$1 AND revision=$2 AND scheduled_at=$3',
-        [guildId, settings.revision, new Date(due)])).rows;
+        'SELECT seconds_before,status FROM chat_clear_notices WHERE guild_id=$1 AND revision=$2 AND scheduled_at=$3 AND schedule_id=$4',
+        [guildId, settings.revision, new Date(due),settings.id])).rows;
       const first = notices.find(n => n.seconds_before === 300);
       const remaining = due - now;
       const stage = !first && remaining <= 300000 ? 300
@@ -50,15 +52,15 @@ export async function processChatClear(pool: Pick<Pool, 'connect'>, guildId: str
         if (stage === 300 && remaining < 300000) {
           // Missing the warning window, including downtime, gives members a fresh five minutes.
           due = now + 300000;
-          await db.query('UPDATE chat_clear_settings SET next_run_at=$2 WHERE guild_id=$1', [guildId, new Date(due)]);
+          await db.query('UPDATE chat_clear_settings SET next_run_at=$2 WHERE guild_id=$1 AND id=$3', [guildId, new Date(due),settings.id]);
         }
-        await db.query(`INSERT INTO chat_clear_notices (guild_id,revision,scheduled_at,seconds_before) VALUES ($1,$2,$3,$4)`,
-          [guildId, settings.revision, new Date(due), stage]);
+        await db.query(`INSERT INTO chat_clear_notices (guild_id,revision,scheduled_at,seconds_before,schedule_id) VALUES ($1,$2,$3,$4,$5)`,
+          [guildId, settings.revision, new Date(due), stage,settings.id]);
         await db.query('COMMIT');
         // Claim before send: an unknown send outcome is displayed, never blindly reposted.
         let status = 'unconfirmed', id: string | null = null;
         try {
-          const current = await readChatClearSettings(db, guildId);
+          const current = await readChatClearSettings(db, guildId,settings.id);
           if (!current.enabled || current.revision !== settings.revision) status = 'cancelled';
           else if (await deps.canClear(settings.channel_id)) {
             id = await deps.notify(settings.channel_id, stage);
@@ -67,17 +69,17 @@ export async function processChatClear(pool: Pick<Pool, 'connect'>, guildId: str
           }
         } catch { /* A lost response is not permission to send twice. */ }
         await db.query(`UPDATE chat_clear_notices SET status=$5,message_id=$6
-          WHERE guild_id=$1 AND revision=$2 AND scheduled_at=$3 AND seconds_before=$4`,
-          [guildId, settings.revision, new Date(due), stage, status, id]);
+          WHERE guild_id=$1 AND revision=$2 AND scheduled_at=$3 AND seconds_before=$4 AND schedule_id=$7`,
+          [guildId, settings.revision, new Date(due), stage, status, id,settings.id]);
         return true;
       }
       // The initial warning must be confirmed before any deletion. Admins can reset an uncertain cycle by switching Off then On.
       if (first?.status !== 'sent' || due > now) { await db.query('COMMIT'); return false; }
       const cutoff = clearCutoff(now);
-      run = (await db.query<ChatClearRun>(`INSERT INTO chat_clear_runs (guild_id,channel_id,revision,cutoff_id,cursor_id)
-        VALUES ($1,$2,$3,$4,$4) RETURNING *`, [guildId, settings.channel_id, settings.revision, cutoff])).rows[0]!;
+      run = (await db.query<ChatClearRun>(`INSERT INTO chat_clear_runs (guild_id,channel_id,revision,cutoff_id,cursor_id,schedule_id)
+        VALUES ($1,$2,$3,$4,$4,$5) RETURNING *`, [guildId, settings.channel_id, settings.revision, cutoff,settings.id])).rows[0]!;
       await db.query("INSERT INTO audit_events (guild_id,actor_id,event_type,details) VALUES ($1,$2,'CHAT_CLEAR_STARTED',$3::jsonb)",
-        [guildId, deps.botId(), JSON.stringify({ run_id: run.run_id, channel_id: run.channel_id, cutoff_id: cutoff, preserve_pins: true })]);
+        [guildId, deps.botId(), JSON.stringify({ schedule_id:settings.id,run_id: run.run_id, channel_id: run.channel_id, cutoff_id: cutoff, preserve_pins: true })]);
       await db.query('COMMIT'); return true;
     }
     if (new Date(run.retry_at).getTime() > now) { await db.query('COMMIT'); return false; }
@@ -116,9 +118,9 @@ export async function processChatClear(pool: Pick<Pool, 'connect'>, guildId: str
       // Skip missed ticks, rather than replaying many destructive catch-up sweeps after downtime.
       const previous = new Date(settings.next_run_at!).getTime(), interval = settings.interval_hours * 3600000;
       const next = previous + (Math.floor((now - previous) / interval) + 1) * interval;
-      await db.query('UPDATE chat_clear_settings SET next_run_at=$2 WHERE guild_id=$1', [guildId, new Date(next)]);
+      await db.query('UPDATE chat_clear_settings SET next_run_at=$2 WHERE guild_id=$1 AND id=$3', [guildId, new Date(next),settings.id]);
       await db.query("INSERT INTO audit_events (guild_id,actor_id,event_type,details) VALUES ($1,$2,'CHAT_CLEAR_COMPLETED',$3::jsonb)",
-        [guildId, deps.botId(), JSON.stringify({ run_id: run.run_id, channel_id: run.channel_id, removed_or_absent: run.removed_or_absent, preserved: run.preserved })]);
+        [guildId, deps.botId(), JSON.stringify({ schedule_id:settings.id,run_id: run.run_id, channel_id: run.channel_id, removed_or_absent: run.removed_or_absent, preserved: run.preserved })]);
     }
     await db.query('COMMIT'); return true;
   } catch (error) {
