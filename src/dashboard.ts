@@ -44,7 +44,10 @@ import type { StarboardResources } from './starboard-settings.js';
 import type { AuditRow } from './web-pages.js';
 
 type Session = { user_id: string; display_name: string };
-type Options = {
+export type DashboardOptions = {
+  guildName?:()=>string;
+  resolveLoginGuild?:(userId:string)=>Promise<string|null>;
+  onSessionReplaced?:(token:string)=>Promise<void>;
   resourceImportDependencies?: ResourceDependencies;
   pool: Pick<Pool, 'query' | 'connect'>;
   guildId: string;
@@ -80,22 +83,22 @@ function headers(response: ServerResponse, nonce: string, socialImages = false):
     `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${socialImages ? "; img-src 'self' blob:" : ''}`);
 }
 
-function html(response: ServerResponse, status: number, render: (nonce: string) => string, socialImages = false): void {
+export function html(response: ServerResponse, status: number, render: (nonce: string) => string, socialImages = false): void {
   const nonce = randomToken();
   headers(response, nonce, socialImages);
   response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
   response.end(render(nonce));
 }
-function message(response: ServerResponse, status: number, title: string, text: string): void {
+export function message(response: ServerResponse, status: number, title: string, text: string): void {
   html(response, status, (nonce) => messagePage(title, text, nonce));
 }
-function redirect(response: ServerResponse, location: string): void {
+export function redirect(response: ServerResponse, location: string): void {
   headers(response, randomToken());
   response.writeHead(303, { Location: location });
   response.end();
 }
 
-export function createDashboardHandler(options: Options) {
+export function createDashboardHandler(options: DashboardOptions) {
   const { pool, guildId, config, isBotReady, readMemberRoles } = options;
   const fetcher = options.fetcher ?? fetch;
   let windowStart = Date.now();
@@ -199,7 +202,7 @@ export function createDashboardHandler(options: Options) {
         return;
       }
       // A completed sign-in attempt replaces any previous browser identity.
-      if (sessionToken) await pool.query('DELETE FROM dashboard_sessions WHERE token_hash = $1', [digest(sessionToken)]);
+      if (sessionToken) {await options.onSessionReplaced?.(sessionToken);await pool.query('DELETE FROM dashboard_sessions WHERE token_hash = $1', [digest(sessionToken)]);}
       response.setHeader('Set-Cookie', [cookie(loginName, '', 0, config.secure), cookie(sessionName, '', 0, config.secure)]);
       if (params.has('error')) {
         message(response, 400, 'Sign-in cancelled', 'You can start again whenever you are ready.');
@@ -234,8 +237,9 @@ export function createDashboardHandler(options: Options) {
         if (typeof user.id !== 'string' || !/^\d{17,20}$/.test(user.id) || typeof user.username !== 'string') {
           throw new Error('INVALID_IDENTITY');
         }
-        const roles = await readMemberRoles(user.id);
-        const access = roles ? await getStaffAccess(pool, guildId, user.id, roles) : 'none';
+        const loginGuild=options.resolveLoginGuild?await options.resolveLoginGuild(user.id):guildId;
+        const roles=options.resolveLoginGuild?null:await readMemberRoles(user.id);
+        const access=options.resolveLoginGuild?(loginGuild?'admin':'none'):roles?await getStaffAccess(pool,guildId,user.id,roles):'none';
         if (access === 'none') {
           message(response, 403, 'Staff access required', 'Your account does not currently have a configured Maru staff role in this server.');
           return;
@@ -244,7 +248,7 @@ export function createDashboardHandler(options: Options) {
         await pool.query(
           `INSERT INTO dashboard_sessions (token_hash, guild_id, user_id, display_name, expires_at)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '8 hours')`,
-          [digest(newSession), guildId, user.id, (typeof user.global_name === 'string' ? user.global_name : user.username).slice(0, 100)]);
+          [digest(newSession), loginGuild, user.id, (typeof user.global_name === 'string' ? user.global_name : user.username).slice(0, 100)]);
         response.setHeader('Set-Cookie', [
           cookie(loginName, '', 0, config.secure), cookie(sessionName, newSession, 28800, config.secure),
         ]);
@@ -620,7 +624,7 @@ export function createDashboardHandler(options: Options) {
       `SELECT event_id, event_type, actor_id, details, created_at FROM audit_events
        WHERE guild_id = $1 ORDER BY event_id DESC LIMIT 20`, [guildId]);
     html(response, 200, (nonce) => dashboardPage({ name: session.display_name, access, guildId,
-      botReady: isBotReady(), events: events.rows, csrf: logoutProof(sessionToken), nonce }));
+      botReady: isBotReady(), guildName:options.guildName?.(),events: events.rows, csrf: logoutProof(sessionToken), nonce }));
   }
 
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {

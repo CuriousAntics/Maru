@@ -17,3 +17,11 @@ export function port(): number {
   }
   return value;
 }
+
+export function configuredGuildIds(env:NodeJS.ProcessEnv=process.env):string[]{
+  const raw=env.DISCORD_GUILD_IDS?.trim()||env.DISCORD_TEST_GUILD_ID?.trim();
+  if(!raw)throw new Error('MISSING_DISCORD_GUILD_IDS');
+  const ids=[...new Set(raw.split(/[,\s]+/).filter(Boolean))];
+  if(!ids.length||ids.length>10||ids.some(id=>!/^\d{17,20}$/.test(id)))throw new Error('INVALID_DISCORD_GUILD_IDS');
+  return ids;
+}
