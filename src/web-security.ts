@@ -92,8 +92,8 @@ export function linkSettingsProof(token: string,section: string,revision: number
  return createHmac('sha256',token).update(`maru-links:${section}:${revision}:${sharedRevision}`).digest('base64url');
 }
 
-export function chatClearProof(token: string, revision: number): string {
-  return createHmac('sha256', token).update(`maru-chat-clear:${revision}`).digest('base64url');
+export function chatClearProof(token: string, revision: number, scheduleId:string): string {
+  return createHmac('sha256', token).update(`maru-chat-clear:${scheduleId}:${revision}`).digest('base64url');
 }
 
 export function customCommandProof(token: string, name: string, revision: number): string {
