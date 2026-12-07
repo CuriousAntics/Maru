@@ -3,12 +3,14 @@ import type {APIChannel,APIMessage,Client,RESTGetAPIGuildMemberResult} from 'dis
 import {postId} from './announcements.js';
 import {ResourceImportError} from './resource-import.js';
 import type {ResourceDependencies} from './resource-import.js';
+import {checkResourceLink} from './resource-link-check.js';
 import {resourcePost,importMarker} from './resource-links.js';
 export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>):ResourceDependencies{
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
  const checkThread=(t:APIChannel,forum:string)=>{if(!t||t.type!==ChannelType.PublicThread||t.guild_id!==guildId||t.parent_id!==forum||!postId(t.id))throw new ResourceImportError('THREAD_SCOPE');return t;};
  return {
+  checkLink:checkResourceLink,
   botId:()=>client.user?.id??'',
   readRoles:async id=>{try{const m=await get(Routes.guildMember(guildId,id)) as RESTGetAPIGuildMemberResult;if(m.user?.id!==id||!Array.isArray(m.roles)||m.roles.some(r=>!postId(r)))throw new Error('INVALID_MEMBER');return m.roles;}catch(err){if(err&&typeof err==='object'&&'code'in err&&Number(err.code)===10007)return null;throw err;}},
   inspect:async(source,forum)=>{
