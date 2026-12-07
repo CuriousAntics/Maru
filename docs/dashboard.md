@@ -1,3 +1,7 @@
+# Current multi-server setup
+
+The shared server selector and server-specific page URLs are described in [multi-server.md](multi-server.md). Existing sign-ins and server settings are preserved. The original single-server setup below remains applicable through the legacy fallback.
+
 # Dashboard sign in
 
 The dashboard supports Discord sign-in, a live staff access display, the latest 20 audit events for the configured test server, and sign-out. Staff can browse [Moderation case history](case-history.md), filter by member ID, and inspect individual saved cases. The server settings page now configures the moderation log destination; see [Server settings](server-settings.md). Grant/revoke website forms are not included yet.

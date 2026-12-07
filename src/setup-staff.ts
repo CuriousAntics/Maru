@@ -1,19 +1,21 @@
 import { REST, Routes } from 'discord.js';
 import type { RESTGetAPIGuildRolesResult } from 'discord.js';
 import pg from 'pg';
-import { required, snowflake } from './config.js';
+import { required, configuredGuildIds } from './config.js';
 
 let stage = 'configuration';
 
 async function setup(): Promise<void> {
-  const [adminRoleId, moderatorRoleId, ...extra] = process.argv.slice(2);
+  const [adminRoleId, moderatorRoleId, selectedGuildId, ...extra] = process.argv.slice(2);
   if (!adminRoleId || !moderatorRoleId || extra.length ||
       !/^\d{17,20}$/.test(adminRoleId) || !/^\d{17,20}$/.test(moderatorRoleId)) {
     throw new Error('EXPECTED_ADMIN_AND_MODERATOR_ROLE_IDS');
   }
   if (adminRoleId === moderatorRoleId) throw new Error('ROLES_MUST_BE_DIFFERENT');
 
-  const guildId = snowflake('DISCORD_TEST_GUILD_ID');
+  const ids=configuredGuildIds();
+  const guildId=selectedGuildId??(ids.length===1?ids[0]:undefined);
+  if(!guildId||!ids.includes(guildId))throw new Error('CHOOSE_CONFIGURED_GUILD_ID');
   if (adminRoleId === guildId || moderatorRoleId === guildId) {
     throw new Error('EVERYONE_ROLE_NOT_ALLOWED');
   }
@@ -80,8 +82,8 @@ async function setup(): Promise<void> {
     await client.query('COMMIT');
     transaction = false;
     console.log(added ? `Saved ${added} new staff role mapping(s).` : 'Staff mappings already match; no changes made.');
-    console.log('Configured test server: Admin -> admin; Mods -> moderator.');
-    console.log('Role mappings are stored. Command enforcement will be added next.');
+    console.log(`Configured server ${guildId}: Admin -> admin; Mods -> moderator.`);
+    console.log('Role mappings are stored for this server only.');
   } catch (error) {
     if (transaction) {
       try { await client.query('ROLLBACK'); } catch { /* Preserve the original error. */ }

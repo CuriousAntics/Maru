@@ -1,6 +1,6 @@
 # Staff access commands
 
-These commands operate only in `DISCORD_TEST_GUILD_ID` during development. They change Maru's database grants, not Discord roles or Discord Administrator permissions. Responses are private to the command user.
+These commands operate in their own configured Discord server. Use `DISCORD_GUILD_IDS` for multiple servers or the legacy `DISCORD_TEST_GUILD_ID` fallback; see [multi-server setup](multi-server.md). They change Maru's database grants, not Discord roles or Discord Administrator permissions. Responses are private to the command user.
 
 ## Check your access
 
