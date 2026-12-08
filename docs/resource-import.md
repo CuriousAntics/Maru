@@ -159,7 +159,7 @@ Maru claims and creates its forum post. This also applies to approvals saved
 before this update. Paused imports stay paused; previously sent posts, original
 messages, scan cursors, titles, tags, and duplicate records are preserved.
 
-- A successful HTTP 2xx response allows publication. Public redirects are followed
+- A successful HTTP 2xx response allows publication. Redirects on the original website/source are followed
   for up to five hops; the original resource URL is retained in the forum post.
 - HTTP 404/410 automatically marks the resource **skipped — broken link**,
   without staff review. YouTube video links also require
@@ -198,8 +198,54 @@ connection to prevent redirect or DNS rebinding access to internal services.
 2. Open the same server and saved import. Verify the previous sent count and
    paused state. Do not start over or delete its database records.
 3. Click **Resume** if it was paused during publication. Remaining approvals are
-   checked as they are processed; sent items are neither rechecked nor resent.
+   checked as they are processed; publication does not recheck or resend sent items.
 4. Use **Refresh progress**. Broken links are skipped automatically. Inspect `failed` items
    in **Needs review** only for uncertain checks. Resuming does not reapprove these items automatically.
-5. Review any held links and retry or skip them as described above. This feature
-   does not edit or delete posts sent before the update.
+5. Review any held links and retry or skip them as described above. Publication does not edit or delete existing posts; the separate cleanup
+   control described below can remove off-source imported posts.
+
+## Keep redirects on the original source
+
+Approved links are now skipped automatically when an HTTP redirect leaves their
+original website/source. Each hop is checked before requesting that destination;
+a redirect cannot pass through an unrelated site and return to the original.
+
+- Hostnames must match after case, trailing-dot, and `www.` normalization.
+- Known YouTube aliases (`youtu.be`, `youtube.com`, `www.youtube.com`, and
+  `m.youtube.com`) are allowed only when a video link keeps the same video ID.
+- Different domains and other subdomains are not assumed to have common ownership.
+  General URL shorteners and renamed domains therefore skip automatically unless
+  an explicit source alias is supported. No staff review is needed for these skips.
+- This does not detect domain resale, unrelated content served at the same URL,
+  JavaScript navigation, or HTML meta-refresh navigation. It checks HTTP redirects.
+
+### Remove already imported off-source redirects
+
+1. Deploy this update and migration `034_resource_source_cleanup.sql` while the
+   existing import remains paused. Migration does not start cleanup or publish.
+2. In the same saved import, click **Check sent posts and remove off-source
+   redirects**. It checks only `sent` items recorded by this import in this server.
+3. Refresh progress to see cleanup `pending`, `kept`, `removed`, `held`, or `failed`
+   counts. A confirmed off-source redirect is removed automatically, with no
+   per-item approval. Original source-channel messages stay intact.
+4. Cleanup verifies the saved thread's server, destination forum, bot owner,
+   starter-message author, exact original URL, and unique import marker before
+   deletion. Posts with replies are preserved. Manually posted forum resources
+   and other import/server records are never queued for deletion.
+5. HTTP errors, timeouts, dead links, and access restrictions alone do not authorize
+   deletion of an already sent post. Those are held. Ownership failures, replies,
+   or unconfirmed deletion outcomes are recorded without claiming a deletion.
+6. **Pause** stops cleanup as well as publishing. A request already in flight can
+   finish. Cleanup resumes after a process restart using its durable saved queue;
+   a claimed deletion rechecks the same immutable thread ID and requires a fresh
+   off-source result before another delete request. A missing thread
+   is reconciled as removed instead of deleting a different post.
+7. Cleanup finishes with publication still paused. When ready, type `IMPORT` and
+   choose **Publish approved posts** to reindex duplicates and process remaining
+   approvals with the new source filter. `Resume` only continues an active phase;
+   it does not start publication from `review` or `completed`.
+
+Removed posts retain their original context, thread ID and cleanup result in
+**All results**, with status `skipped`. They are excluded from future automatic
+publication and from **Needs review**. Deleting a Discord forum post is permanent;
+the cleanup button starts these deletions directly, rather than a review queue.
