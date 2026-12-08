@@ -28,6 +28,18 @@ export function requestResourceHeaders(url:URL,address:Address,signal:AbortSigna
   req.on('error',reject);req.end();
  });
 }
+// Do not infer ownership from a shared parent-domain suffix. Only exact hosts,
+// their www form, and these explicit source aliases count as the same source.
+export function sameResourceSource(original:URL,destination:URL){
+ const host=(url:URL)=>url.hostname.toLowerCase().replace(/\.$/,'').replace(/^www\./,'');
+ const a=host(original),b=host(destination);
+ const youtube=new Set(['youtu.be','youtube.com','m.youtube.com']);
+ if(youtube.has(a)&&youtube.has(b)){
+  const video=(url:URL)=>{const key=resourceKey(url.href);return key&&/^https:\/\/youtube\.com\/watch\?v=([\w-]{11})$/.exec(key)?.[1];};
+  const id=video(original);return !id||video(destination)===id;
+ }
+ return a===b;
+}
 const result=(state:ResourceLinkCheck['state'],reason:string,httpStatus:number|null=null):ResourceLinkCheck=>({state,reason,httpStatus});
 export function createResourceLinkChecker(options:CheckOptions={}){
  const resolve=options.resolve??(host=>lookup(host,{all:true,verbatim:true})),request=options.request??requestResourceHeaders;
@@ -41,7 +53,7 @@ export function createResourceLinkChecker(options:CheckOptions={}){
   });
   try{
    async function probe(start:string):Promise<ResourceLinkCheck>{
-    let url=target(start);const seen=new Set<string>();
+    let url=target(start);const original=url;const seen=new Set<string>();
     for(let n=0;n<=5;n++){
      if(seen.has(url.href))return result('review','REDIRECT_LOOP');seen.add(url.href);
      const host=url.hostname.replace(/^\[|\]$/g,''),literal=isIP(host);
@@ -51,7 +63,7 @@ export function createResourceLinkChecker(options:CheckOptions={}){
      const headers=await bounded(()=>request(url,address,signal));
      if([301,302,303,307,308].includes(headers.status)){
       if(!headers.location||n===5)return result('review','REDIRECT_LIMIT',headers.status);
-      const next=target(new URL(headers.location,url).href);if(url.protocol==='https:'&&next.protocol==='http:')return result('review','UNSAFE_TARGET');url=next;continue;
+      const next=target(new URL(headers.location,url).href);if(!sameResourceSource(original,next))return result('broken','OFF_SOURCE_REDIRECT',headers.status);if(url.protocol==='https:'&&next.protocol==='http:')return result('review','UNSAFE_TARGET');url=next;continue;
      }
      if(headers.status===404||headers.status===410)return result('broken','HTTP_'+headers.status,headers.status);
      if(headers.status>=200&&headers.status<300)return result('working','HTTP_OK',headers.status);

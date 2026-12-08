@@ -17,12 +17,12 @@ for(const status of [404,410])test('confirmed missing response '+status+' is bro
 for(const status of [0,300,400,401,403,405,408,429,451,500,503])test('inconclusive response '+status+' is held for review',async()=>{
  const check=createResourceLinkChecker({resolve,request:async()=>({status})});assert.equal((await check('https://example.org/a')).state,'review');
 });
-test('follows bounded relative/public redirects and checks each destination DNS',async()=>{
- const hosts:string[]=[],urls:string[]=[];const check=createResourceLinkChecker({resolve:async host=>{hosts.push(host);return [address];},request:async url=>{urls.push(url.href);return urls.length===1?{status:301,location:'/new'}:urls.length===2?{status:302,location:'https://other.org/end'}:{status:200};}});
- assert.equal((await check('http://example.org/old')).state,'working');assert.deepEqual(hosts,['example.org','example.org','other.org']);assert.deepEqual(urls,['http://example.org/old','http://example.org/new','https://other.org/end']);
+test('follows bounded same-website redirects and checks each destination DNS',async()=>{
+ const hosts:string[]=[],urls:string[]=[];const check=createResourceLinkChecker({resolve:async host=>{hosts.push(host);return [address];},request:async url=>{urls.push(url.href);return urls.length===1?{status:301,location:'/new'}:urls.length===2?{status:302,location:'https://www.example.org/end'}:{status:200};}});
+ assert.equal((await check('http://example.org/old')).state,'working');assert.deepEqual(hosts,['example.org','example.org','www.example.org']);assert.deepEqual(urls,['http://example.org/old','http://example.org/new','https://www.example.org/end']);
 });
 for(const location of ['http://127.0.0.1/','https://[::1]/','http://169.254.169.254/latest/meta-data','https://private.org/','https://user:pass@example.org/','file:///etc/passwd','https://example.org:8443/','http://example.org/'])test('blocks unsafe redirect '+location,async()=>{
- let calls=0;const check=createResourceLinkChecker({resolve:async host=>host==='private.org'?[{address:'10.0.0.1',family:4}]:[address],request:async()=>{calls++;return {status:302,location};}});assert.equal((await check('https://example.org/a')).state,'review');assert.equal(calls,1);
+ let calls=0;const check=createResourceLinkChecker({resolve:async host=>host==='private.org'?[{address:'10.0.0.1',family:4}]:[address],request:async()=>{calls++;return {status:302,location};}});assert.notEqual((await check('https://example.org/a')).state,'working');assert.equal(calls,1);
 });
 for(const url of ['http://2130706433','http://0x7f000001','http://0177.0.0.1','http://[::ffff:127.0.0.1]','http://localhost','http://db.railway.internal','http://example.local','https://user:pass@example.org','ftp://example.org','http://example.org:8080'])test('does not request unsafe target '+url,async()=>{
  let calls=0;const check=createResourceLinkChecker({resolve,request:async()=>{calls++;return {status:200};}});assert.equal((await check(url)).state,'review');assert.equal(calls,0);
@@ -59,4 +59,17 @@ test('transport pins socket DNS while retaining Host, sends no credentials, and 
   // above never permits this address and never exposes an address override to users.
   const url=new URL(`http://example.org:${(server.address() as AddressInfo).port}/large-file`);const r=await requestResourceHeaders(url,{address:'127.0.0.1',family:4},AbortSignal.timeout(1000));assert.equal(r.status,200);assert.equal(got,true);
  }finally{server.closeAllConnections();await new Promise<void>(yes=>server.close(()=>yes()));}
+});
+test('unrelated redirects are automatically broken and destination is never requested',async()=>{
+ for(const destination of ['https://parking.org/','https://example.org.evil.org/','https://some.example.org/','https://other.org/']){
+  let calls=0;const check=createResourceLinkChecker({resolve,request:async()=>{calls++;return {status:302,location:destination};}});assert.deepEqual(await check('https://example.org/resource'),{state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302});assert.equal(calls,1);
+ }
+});
+test('YouTube short links keep their original video identity across source aliases',async()=>{
+ for(const [destination,expected] of [['https://www.youtube.com/watch?v=abcdefghijk','working'],['https://m.youtube.com/watch?v=abcdefghijk','working'],['https://youtube.com/watch?v=zyxwvutsrqp','broken'],['https://youtube.com/','broken'],['https://other.org/watch?v=abcdefghijk','broken']] as const){
+  let calls=0;const check=createResourceLinkChecker({resolve,request:async()=>++calls===1?{status:302,location:destination}:{status:200}});assert.equal((await check('https://youtu.be/abcdefghijk')).state,expected);
+ }
+});
+test('an intermediate unrelated redirect is rejected even if it might return to the source later',async()=>{
+ let calls=0;const check=createResourceLinkChecker({resolve,request:async()=>++calls===1?{status:301,location:'/moved'}:{status:302,location:'https://redirector.org/?to=https://example.org'}});assert.equal((await check('https://example.org/a')).reason,'OFF_SOURCE_REDIRECT');assert.equal(calls,2);
 });

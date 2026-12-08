@@ -35,7 +35,7 @@ const request=(path='/resource-import',init:RequestInit={})=>fetch(base+path,{..
 const form=(patch:Record<string,string>={})=>new URLSearchParams({id,revision:'0',csrf:formProof(token,`resource-import:${id}:0::`),action:'start',source,forum,...patch});
 const post=(body=form(),origin=base)=>request('/resource-import',{method:'POST',headers:{origin,'content-type':'application/x-www-form-urlencoded'},body});
 before(async()=>{for(const name of(await readdir(new URL('../migrations/',import.meta.url))).filter(n=>n.endsWith('.sql')).sort())await db.exec(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8'));await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));base=`http://127.0.0.1:${(server.address() as AddressInfo).port}`;});
-beforeEach(async()=>{id=randomUUID();token=randomToken();roles=[admin];resources={sourceName:'old-resources',forumName:'resources',tags:[{id:tag,name:'Blender'},{id:otherTag,name:'Other'}],requiresTag:true};messages=new Map();active=[];archives=[];sent=[];createFailure='none';failSql=null;lockBusy=false;unlockFailed=false;discarded=false;tx=false;reads=[];inspectHook=undefined;readHook=undefined;checkHook=undefined;checked=[];
+beforeEach(async()=>{id=randomUUID();token=randomToken();roles=[admin];resources={sourceName:'old-resources',forumName:'resources',tags:[{id:tag,name:'Blender'},{id:otherTag,name:'Other'}],requiresTag:true};messages=new Map();active=[];archives=[];sent=[];createFailure='none';failSql=null;lockBusy=false;unlockFailed=false;discarded=false;tx=false;reads=[];inspectHook=undefined;readHook=undefined;checkHook=undefined;checked=[];deps.removeImported=undefined;
  await db.exec('TRUNCATE guild_settings CASCADE');await query('INSERT INTO guild_settings(guild_id) VALUES($1),($2)',[guild,other]);await query("INSERT INTO staff_roles(guild_id,role_id,access_level) VALUES($1,$2,'admin'),($1,$3,'moderator')",[guild,admin,mod]);await query("INSERT INTO dashboard_sessions(token_hash,guild_id,user_id,display_name,expires_at) VALUES($1,$2,$3,'Tester',NOW()+INTERVAL '1 hour')",[digest(token),guild,actor]);handler=createDashboardHandler({pool,guildId:guild,config:{origin:base,applicationId:bot,clientSecret:'fake',secure:false},isBotReady:()=>true,readMemberRoles:async()=>roles,resourceImportDependencies:deps});});
 after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));await db.close();});
 test('normalization merges tracking, fragments, http/www and YouTube aliases without merging different resources',()=>{
@@ -194,4 +194,54 @@ test('resuming a partially posted import preserves all 234 sent rows and only ch
 test('automatically skipped broken links stay excluded from review and future bulk publications',async()=>{
  messages.set(source,[msg(1,'https://example.com/gone')]);await scan();checkHook=async()=>({state:'broken',reason:'HTTP_404',httpStatus:404});await change('publish_all',{confirmation:'IMPORT'});await finish();const a=(await items())[0]!;assert.equal(a.status,'skipped');await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(checked.length,1);assert.equal(sent.length,0);assert.equal((await items())[0]!.status,'skipped');await assert.rejects(change('edit',{itemId:a.id,itemRevision:a.revision,title:a.title,tags:a.tags}),/STALE/);
  const review=await(await request()).text(),all=await(await request('/resource-import?filter=all')).text();assert.doesNotMatch(review,/skipped — broken link/);assert.match(all,/skipped — broken link/);assert.match(all,/HTTP 404/);
+});
+async function prepareCleanup(){messages.set(source,[msg(1,'https://example.com/a'),msg(2,'https://example.com/b')]);await scan();await change('publish_all',{confirmation:'IMPORT'});await finish();await change('pause');}
+async function cleanupFinish(){for(let n=0;n<10&&(await run()).cleanup_active;n++)await tick();}
+test('off-source approvals are skipped automatically without publishing or review',async()=>{
+ messages.set(source,[msg(1,'https://example.com/a')]);await scan();checkHook=async()=>({state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302});await change('publish_all',{confirmation:'IMPORT'});await finish();assert.equal(sent.length,0);const a=(await items())[0]!;assert.equal(a.status,'skipped');assert.equal(a.error,'LINK_SOURCE');assert.doesNotMatch(await(await request()).text(),/skipped — off-source redirect/);
+});
+test('cleanup removes only confirmed off-source sent posts and preserves good posts and source history',async()=>{
+ await prepareCleanup();const original=(await items()).map(i=>i.source_text);const removed:string[]=[];deps.removeImported=async(r,item,current)=>{assert.equal(tx,false);assert.equal(await current(),true);assert.equal(r.guild_id,guild);removed.push(item.id);return 'removed';};checkHook=async url=>url.endsWith('a')?{state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302}:{state:'working',reason:'HTTP_OK',httpStatus:200};
+ await change('cleanup');await cleanupFinish();const all=await items();assert.deepEqual(removed,[all[0]!.id]);assert.deepEqual(all.map(i=>i.status),['skipped','sent']);assert.deepEqual(all.map(i=>i.cleanup_state),['removed','kept']);assert.deepEqual(all.map(i=>i.source_text),original);assert.equal((await run()).paused,true);assert.equal((await run()).cleanup_active,false);assert.equal(sent.length,2);assert.equal((await query('SELECT * FROM resource_import_links WHERE marker=$1',[all[0]!.id])).rows.length,0);
+});
+test('cleanup preserves dead links, inconclusive responses and checker errors without deleting them',async()=>{
+ await prepareCleanup();let removes=0;deps.removeImported=async()=>{removes++;return 'removed';};checkHook=async url=>{if(url.endsWith('a'))return {state:'broken',reason:'HTTP_404',httpStatus:404};throw Error('network');};await change('cleanup');await cleanupFinish();assert.equal(removes,0);assert.ok((await items()).every(i=>i.status==='sent'&&i.cleanup_state==='held'));
+});
+test('cleanup requires a paused completed scan and current full access',async()=>{
+ deps.removeImported=async()=> 'removed';messages.set(source,[msg(1,'https://example.com/a')]);await scan();await assert.rejects(change('cleanup'),/CLEANUP_PAUSE/);await change('pause');roles=[mod];await assert.rejects(change('cleanup'),/ADMIN_REQUIRED/);roles=[admin];await change('cleanup');await assert.rejects(change('resume'),/BUSY/);await assert.rejects(change('publish_all',{confirmation:'IMPORT'}),/BUSY/);await change('pause');assert.equal((await run()).cleanup_active,false);
+});
+test('pause during cleanup check blocks deletion and leaves publication paused',async()=>{
+ await prepareCleanup();let removed=0;deps.removeImported=async()=>{removed++;return 'removed';};await change('cleanup');checkHook=async()=>{await change('pause');return {state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302};};await tick();assert.equal(removed,0);assert.equal((await run()).cleanup_active,false);assert.ok((await items()).every(i=>i.status==='sent'));
+});
+test('cleanup audit failure prevents a deletion and rolls back its claim',async()=>{
+ await prepareCleanup();let removed=0;deps.removeImported=async()=>{removed++;return 'removed';};checkHook=async()=>({state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302});await change('cleanup');failSql='RESOURCE_IMPORT_CLEANUP_CHECK';await tick();failSql=null;assert.equal(removed,0);assert.equal((await run()).cleanup_active,false);assert.ok((await items()).every(i=>i.status==='sent'&&i.cleanup_state==='pending'));
+});
+test('lost cleanup outcome retries only the recorded thread and reconciles its absence',async()=>{
+ await prepareCleanup();let calls=0;deps.removeImported=async(_r,item)=>{assert.equal(item.id,(await items())[0]!.id);calls++;return calls===1?'removed':'missing';};checkHook=async url=>url.endsWith('a')?{state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302}:{state:'working',reason:'HTTP_OK',httpStatus:200};await change('cleanup');failSql='RESOURCE_IMPORT_CLEANUP_RESULT';await tick();failSql=null;assert.equal((await items())[0]!.cleanup_state,'removing');checkHook=async()=>({state:'working',reason:'HTTP_OK',httpStatus:200});await change('cleanup');await cleanupFinish();assert.equal(calls,2);assert.equal((await items())[0]!.cleanup_state,'removed');assert.equal(sent.length,2);
+});
+test('unverified ownership, conversations and deletion failures are preserved',async()=>{
+ await prepareCleanup();deps.removeImported=async(_r,item)=>{throw new ResourceImportError(item.url.endsWith('a')?'CLEANUP_OWNERSHIP':'CLEANUP_REPLIES');};checkHook=async()=>({state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302});await change('cleanup');await cleanupFinish();assert.ok((await items()).every(i=>i.status==='sent'&&i.cleanup_state==='failed'));assert.equal(sent.length,2);
+});
+test('cleanup HTTP uses normal origin/proof protection and reports progress without starting publication',async()=>{
+ await prepareCleanup();deps.removeImported=async()=> 'removed';const r=await run();const fields={action:'cleanup',revision:String(r.revision),csrf:formProof(token,`resource-import:${id}:${r.revision}::`)};assert.equal((await post(form(fields),'https://evil.example')).status,403);assert.equal((await post(form({...fields,csrf:'wrong'}))).status,403);assert.equal((await post(form(fields))).status,303);assert.equal((await run()).paused,true);assert.equal((await run()).cleanup_active,true);const html=await(await request()).text();assert.match(html,/checking sent posts/);assert.match(html,/Sent-post cleanup: pending: 2/);
+});
+test('Discord cleanup checks thread guild, parent, bot ownership, marker, content, replies and pause immediately before delete',async()=>{
+ await prepareCleanup();const r=await run(),item=(await items())[0]!;let condition='good',deletes=0;
+ const starter=()=>({...msg(1,item.url),id:thread,channel_id:thread,author:{id:bot,username:'Maru',bot:true},embeds:[{footer:{text:importMarker(condition==='marker'?randomUUID():item.id)}}],content:condition==='content'?'changed':item.url});
+ const rest:any={post:async()=>{},get:async(route:string)=>{
+  if(condition==='missing')throw {code:10003};
+  if(route.endsWith('/messages/'+thread)){const m=starter();if(condition==='author')m.author.id=human;return m;}
+  if(route.endsWith('/messages'))return condition==='replies'?[starter(),msg(2,'reply',{channel_id:thread})]:[starter()];
+  return {id:thread,guild_id:condition==='guild'?other:guild,parent_id:condition==='parent'?source:forum,type:condition==='type'?ChannelType.GuildText:ChannelType.PublicThread,owner_id:condition==='owner'?human:bot};
+ },delete:async(route:string)=>{assert.equal(route,`/channels/${thread}`);deletes++;}};
+ const adapter=resourceImportDependencies({user:{id:bot}} as any,guild,'secret',rest);
+ for(const bad of ['guild','parent','type','owner','author','marker','content','replies']){condition=bad;await assert.rejects(adapter.removeImported!(r,item,async()=>true));assert.equal(deletes,0);}
+ condition='good';assert.equal(await adapter.removeImported!(r,item,async()=>true,false),'kept');assert.equal(deletes,0);await assert.rejects(adapter.removeImported!(r,item,async()=>false),/PAUSED/);assert.equal(deletes,0);
+ assert.equal(await adapter.removeImported!(r,item,async()=>true),'removed');assert.equal(deletes,1);
+ condition='missing';assert.equal(await adapter.removeImported!(r,item,async()=>true),'missing');assert.equal(deletes,1);
+ await assert.rejects(adapter.removeImported!(r,{...item,guild_id:other},async()=>true),/THREAD_SCOPE/);
+});
+test('cleanup refuses a lost staff grant at the last delete gate and cannot reach another guild',async()=>{
+ await prepareCleanup();let calls=0;deps.removeImported=async(_r,_item,current)=>{roles=[mod];assert.equal(await current(),false);throw new ResourceImportError('PAUSED');};checkHook=async()=>({state:'broken',reason:'OFF_SOURCE_REDIRECT',httpStatus:302});await change('cleanup');await tick();assert.ok((await items()).every(i=>i.status==='sent'));
+ roles=[admin];await assert.rejects(changeResourceImport(pool,input({guildId:other,action:'cleanup',revision:(await run()).revision})),/SESSION_EXPIRED/);
 });

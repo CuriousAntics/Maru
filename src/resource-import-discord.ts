@@ -5,7 +5,7 @@ import {ResourceImportError} from './resource-import.js';
 import type {ResourceDependencies} from './resource-import.js';
 import {checkResourceLink} from './resource-link-check.js';
 import {resourcePost,importMarker} from './resource-links.js';
-export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>):ResourceDependencies{
+export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>&Partial<Pick<REST,'delete'>>):ResourceDependencies{
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
  const checkThread=(t:APIChannel,forum:string)=>{if(!t||t.type!==ChannelType.PublicThread||t.guild_id!==guildId||t.parent_id!==forum||!postId(t.id))throw new ResourceImportError('THREAD_SCOPE');return t;};
@@ -39,6 +39,24 @@ export function resourceImportDependencies(client:Client,guildId:string,token:st
    if(parent)checkThread(c,parent);else if(!c||c.id!==channel||c.type!==ChannelType.GuildText||c.guild_id!==guildId)throw new ResourceImportError('CHANNELS');
    const query=new URLSearchParams({limit:'100'});if(before)query.set('before',before);
    return await get(Routes.channelMessages(channel),query) as APIMessage[];
+  },
+  removeImported:async(run,item,isCurrent,allowDelete=true)=>{
+   if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||!postId(item.thread_id??'')||!postId(run.forum_id))throw new ResourceImportError('THREAD_SCOPE');
+   const route=Routes.channel(item.thread_id!);
+   let channel:APIChannel;
+   try{channel=await get(route) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
+   const t=checkThread(channel,run.forum_id);
+   if(!('owner_id'in t)||t.owner_id!==client.user?.id)throw new ResourceImportError('CLEANUP_OWNERSHIP');
+   const starter=await get(Routes.channelMessage(t.id,t.id)) as APIMessage;
+   if(starter?.id!==t.id||starter.channel_id!==t.id||starter.author?.id!==client.user?.id||starter.webhook_id||starter.content!==item.url||!starter.embeds?.some(e=>e.footer?.text===importMarker(item.id)))throw new ResourceImportError('CLEANUP_OWNERSHIP');
+   // Do not delete an imported post that has since become a conversation.
+   const latest=await get(Routes.channelMessages(t.id),new URLSearchParams({limit:'2'})) as APIMessage[];
+   if(!Array.isArray(latest)||latest.length!==1||latest[0]?.id!==starter.id)throw new ResourceImportError('CLEANUP_REPLIES');
+   if(!allowDelete)return 'kept';
+   if(!rest.delete)throw new ResourceImportError('CLEANUP_UNAVAILABLE');
+   if(!await isCurrent())throw new ResourceImportError('PAUSED');
+   try{await rest.delete(route,{reason:'Resource import: off-source redirect cleanup',signal:AbortSignal.timeout(15000)});}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
+   return 'removed';
   },
   create:async(run,item)=>{
    const {body,files}=resourcePost(item,run.source_id);
