@@ -185,8 +185,9 @@ still contains the intended resource, detect every “not found” page returnin
 HTTP 200, or prove that a download or JavaScript application works. A site may
 work in your signed-in browser while blocking Maru; that result remains held.
 Checks send no Discord token, user cookies, authorization headers, or referrer.
-They read response headers and close the connection without downloading a file
-or executing page content. A total 12-second deadline includes DNS and redirects.
+Availability checks inspect response headers; title-enabled checks may read a
+bounded metadata body as described below. They do not download full files or
+execute page content. A total 12-second deadline includes DNS and redirects.
 Only standard public HTTP/HTTPS destinations are permitted; private/reserved
 addresses and ports are blocked at every hop, and DNS results are pinned to the
 connection to prevent redirect or DNS rebinding access to internal services.
@@ -249,3 +250,90 @@ Removed posts retain their original context, thread ID and cleanup result in
 **All results**, with status `skipped`. They are excluded from future automatic
 publication and from **Needs review**. Deleting a Discord forum post is permanent;
 the cleanup button starts these deletions directly, rather than a review queue.
+
+## Gumroad storefront redirects and source recovery
+
+Legacy links such as `gumroad.com/l/MonserMash_Tails_01` legitimately redirect to
+`mdunnam.gumroad.com/l/MonserMash_Tails_01`. These are the same product/source.
+Maru now permits a move between Gumroad's main host and a single creator
+storefront only when the exact `/l/product` slug is unchanged. Moves to another
+product, a homepage, a different creator from an existing creator URL, or a
+lookalike domain remain blocked. Normal HTTP availability checks still apply.
+
+Earlier versions could incorrectly skip these links or remove their imported
+posts. The saved import context is retained and can be recovered:
+
+1. Keep the import paused while deploying migration
+   `035_resource_source_recovery.sql` and the matching code. Installation does
+   not send, delete, recover, or resume anything automatically.
+2. Choose **Recover valid links skipped by source checking** on the saved import.
+   This queues only automatic `LINK_SOURCE` skips, plus already sent posts with
+   held/failed cleanup outcomes. Manual skips, ordinary broken links, unconfirmed
+   original publication attempts, and unrelated imports/servers are not queued.
+3. Refresh until **checking source recovery** disappears and recovery `pending`
+   reaches zero. `ready` means a fresh check passed and the item is approved for
+   publication; `kept` means a valid already sent post was verified still present.
+   `held` means the URL or existing post could not be verified and stays unchanged.
+4. Already sent candidates are checked for presence and original ownership using
+   a read-only operation, with deletion disabled. A valid post proven missing
+   after an unconfirmed cleanup is queued for recovery; an existing valid post
+   is kept without reposting it. A failed ownership or presence check never
+   authorizes publication or deletion.
+5. Publication stays paused. Type `IMPORT` and choose **Publish approved posts**
+   when recovery finishes. The normal mandatory forum duplicate reindex runs
+   first, followed by another fresh link check before each restored post. There
+   is no blind resend. Titles, tags, attribution, and original text are retained.
+6. Pause stops recovery. Progress survives a process restart. Audit failure rolls
+   back recovery changes, and staff access and server-bound proofs are rechecked.
+
+A recovered removed post is recreated as a new forum post when published; the
+old Discord thread ID cannot be restored. Historical cleanup audit records stay
+available. Neither recovery nor this exception allows unrelated redirects.
+
+## Correct resource titles (including existing forum posts)
+
+New publications now look up the resource's current page metadata instead of
+relying only on old Discord previews, surrounding message text, or URL fragments.
+Cubebrush product headings, Open Graph/Twitter titles, document titles, and public
+YouTube video metadata are used when available. For example, the Cubebrush URL
+`https://cubebrush.co/pavlovich/products/ejf2tq` resolves to **ZBrush 4R8 What's New!**
+rather than its URL product ID or surrounding chat text. Titles fit Discord's
+100-character limit; simple HTML entities are decoded and marketplace suffixes
+are removed where supported. No title is invented when reliable metadata is absent.
+
+After deploying migrations `035` and `036` and the combined patch:
+
+1. Keep the existing import paused. First run **Recover valid links skipped by
+   source checking**, then wait for its queue to finish as described above.
+2. Click **Refresh resource titles (including sent posts)**. This queues current
+   `pending`, `approved`, `failed`, and `sent` resources that have automatic titles.
+   Skipped, duplicate, and uncertain/sending original publications are excluded.
+3. Use **Refresh progress**. Title results include `updated`, `unchanged`,
+   `unavailable`, `missing`, `manual`, or `failed`. A missing or unreliable page
+   title leaves the existing title intact. This queue is processed in saved
+   batches, and publication stays paused throughout it.
+4. Unpublished resources have only their saved title changed; their approval or
+   failure status, tags, attribution, original message text, and files are preserved.
+5. Existing posts are renamed in place, preserving their thread IDs, replies,
+   starter messages, attachments, and tags. Maru verifies the stored server,
+   forum, bot owner, starter author, original URL, and unique import marker first.
+   It sends only the thread `name` field. It never recreates a missing post here.
+6. Titles edited through Maru are protected. Historical item-edit audits are used
+   to preserve old reviewed titles conservatively, including old tag-only reviews
+   that cannot be distinguished from title edits. Future tag-only changes do not
+   mark a title manual. A Discord title that differs from Maru's saved title is
+   treated as a manual edit and preserved instead of overwritten.
+7. Pause stops the title queue. Progress survives a restart, and an interrupted
+   rename checks whether the desired title is already present before retrying.
+   Staff permissions and pause status are rechecked immediately before writes.
+8. When queues finish, type `IMPORT` and choose **Publish approved posts**. That
+   still runs the forum duplicate check and fresh source/availability checks.
+   Unpublished automatic titles are refreshed again just before publication.
+
+Metadata reads use the same public-address pinning, source redirect checks,
+redirect limits, and overall timeout as link checks. At most 256 KiB is read;
+only HTML/XHTML or the known public YouTube oEmbed JSON title is parsed. No scripts
+run, no page assets are fetched, and no user or Discord credentials are sent.
+Compressed/unsupported responses, login/challenge pages, and unavailable metadata
+leave titles unchanged. JavaScript-only sites and inaccurate publisher metadata
+cannot always yield an accurate automatic title.

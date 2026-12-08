@@ -73,3 +73,16 @@ test('YouTube short links keep their original video identity across source alias
 test('an intermediate unrelated redirect is rejected even if it might return to the source later',async()=>{
  let calls=0;const check=createResourceLinkChecker({resolve,request:async()=>++calls===1?{status:301,location:'/moved'}:{status:302,location:'https://redirector.org/?to=https://example.org'}});assert.equal((await check('https://example.org/a')).reason,'OFF_SOURCE_REDIRECT');assert.equal(calls,2);
 });
+test('legacy Gumroad links follow the creator storefront for the exact same product',async()=>{
+ const urls:string[]=[];const check=createResourceLinkChecker({resolve,request:async url=>{urls.push(url.href);return urls.length===1?{status:302,location:'https://mdunnam.gumroad.com/l/MonserMash_Tails_01'}:{status:200};}});assert.equal((await check('https://gumroad.com/l/MonserMash_Tails_01')).state,'working');assert.equal(urls.length,2);
+});
+test('Gumroad source matching rejects different products, creators, homepages and lookalike domains',async()=>{
+ for(const [original,destination] of [
+  ['https://gumroad.com/l/old','https://creator.gumroad.com/l/different'],
+  ['https://gumroad.com/l/old','https://creator.gumroad.com/'],
+  ['https://gumroad.com/l/old','https://creator.gumroad.com.evil.org/l/old'],
+  ['https://gumroad.com/l/old','https://evilgumroad.com/l/old'],
+  ['https://alice.gumroad.com/l/old','https://bob.gumroad.com/l/old'],
+  ['https://gumroad.com/l/old','https://multi.creator.gumroad.com/l/old'],
+ ]){const check=createResourceLinkChecker({resolve,request:async()=>({status:302,location:destination})});assert.equal((await check(original)).reason,'OFF_SOURCE_REDIRECT');}
+});

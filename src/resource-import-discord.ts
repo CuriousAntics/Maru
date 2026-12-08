@@ -3,14 +3,15 @@ import type {APIChannel,APIMessage,Client,RESTGetAPIGuildMemberResult} from 'dis
 import {postId} from './announcements.js';
 import {ResourceImportError} from './resource-import.js';
 import type {ResourceDependencies} from './resource-import.js';
-import {checkResourceLink} from './resource-link-check.js';
+import {checkResourceLinkWithTitles} from './resource-link-check.js';
 import {resourcePost,importMarker} from './resource-links.js';
-export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>&Partial<Pick<REST,'delete'>>):ResourceDependencies{
+export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>&Partial<Pick<REST,'delete'|'patch'>>):ResourceDependencies{
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
  const checkThread=(t:APIChannel,forum:string)=>{if(!t||t.type!==ChannelType.PublicThread||t.guild_id!==guildId||t.parent_id!==forum||!postId(t.id))throw new ResourceImportError('THREAD_SCOPE');return t;};
  return {
-  checkLink:checkResourceLink,
+  checkLink:checkResourceLinkWithTitles,
+  readTitle:checkResourceLinkWithTitles,
   botId:()=>client.user?.id??'',
   readRoles:async id=>{try{const m=await get(Routes.guildMember(guildId,id)) as RESTGetAPIGuildMemberResult;if(m.user?.id!==id||!Array.isArray(m.roles)||m.roles.some(r=>!postId(r)))throw new Error('INVALID_MEMBER');return m.roles;}catch(err){if(err&&typeof err==='object'&&'code'in err&&Number(err.code)===10007)return null;throw err;}},
   inspect:async(source,forum)=>{
@@ -57,6 +58,21 @@ export function resourceImportDependencies(client:Client,guildId:string,token:st
    if(!await isCurrent())throw new ResourceImportError('PAUSED');
    try{await rest.delete(route,{reason:'Resource import: off-source redirect cleanup',signal:AbortSignal.timeout(15000)});}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
    return 'removed';
+  },
+  renameImported:async(run,item,title,isCurrent)=>{
+   if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||!postId(item.thread_id??'')||!title.trim()||title.length>100)throw new ResourceImportError('THREAD_SCOPE');
+   const route=Routes.channel(item.thread_id!);let channel:APIChannel;
+   try{channel=await get(route) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return {state:'missing'};throw error;}
+   const t=checkThread(channel,run.forum_id);
+   if(!('owner_id'in t)||t.owner_id!==client.user?.id)throw new ResourceImportError('CLEANUP_OWNERSHIP');
+   const starter=await get(Routes.channelMessage(t.id,t.id)) as APIMessage;
+   if(starter?.id!==t.id||starter.channel_id!==t.id||starter.author?.id!==client.user?.id||starter.webhook_id||starter.content!==item.url||!starter.embeds?.some(e=>e.footer?.text===importMarker(item.id)))throw new ResourceImportError('CLEANUP_OWNERSHIP');
+   if(t.name===title)return {state:'unchanged'};
+   if(t.name!==item.title)return {state:'manual',title:t.name??undefined};
+   if(!rest.patch)throw new ResourceImportError('TITLE_UNAVAILABLE');
+   if(!await isCurrent())throw new ResourceImportError('PAUSED');
+   const changed=checkThread(await rest.patch(route,{body:{name:title},reason:'Resource import: correct resource page title',signal:AbortSignal.timeout(15000)}) as APIChannel,run.forum_id);
+   if(changed.id!==t.id||changed.name!==title)throw Error('UNCONFIRMED_TITLE');return {state:'updated'};
   },
   create:async(run,item)=>{
    const {body,files}=resourcePost(item,run.source_id);
