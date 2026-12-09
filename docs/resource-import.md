@@ -337,3 +337,45 @@ run, no page assets are fetched, and no user or Discord credentials are sent.
 Compressed/unsupported responses, login/challenge pages, and unavailable metadata
 leave titles unchanged. JavaScript-only sites and inaccurate publisher metadata
 cannot always yield an accurate automatic title.
+
+## Resume an interrupted background job
+
+Operational errors previously discarded which background task was running. With
+migration `037_resource_job_resume.sql`, paused imports with pending title,
+cleanup, or recovery work retain that task identity. The migration records the
+intent only: it does not activate a job or start publishing. Existing item states,
+scan cursors, sent posts, and completed title results are preserved.
+
+- **Resume title refresh**, **Resume source recovery**, or **Resume sent-post
+  cleanup** continues only that saved queue. Publication remains paused.
+- Resume does not reset or requeue completed entries. In particular, a stopped
+  title refresh with 5,532 pending and 249 completed entries keeps those counts
+  and continues the pending/sending title entries.
+- The separate **Refresh resource titles** button intentionally starts a fresh
+  title pass; use the named Resume button to continue an interrupted pass.
+- When a background task completes, its saved mode clears and publication is
+  still paused. Type `IMPORT` and use **Publish approved posts** when ready.
+- Known temporary Discord rate limits, service interruptions, database timeouts,
+  connection failures, or transaction contention receive up to three consecutive
+  automatic retries. The delay is at least 30/60/90 seconds and respects a longer
+  Discord retry/reset delay. Successful progress clears the retry budget.
+- Permission loss, staff-access loss, schema problems, and unexpected errors stop
+  the task immediately. Exhausted temporary retries also stop; the queue remains
+  resumable. Manual Pause wins over an in-flight retry and prevents reactivation.
+- Automatic retries apply only to background tasks. Publication attempts with
+  uncertain delivery retain the existing no-blind-resend protections.
+- An interrupted title change checks the same thread and desired title before
+  writing again. Cleanup retries reverify the same saved thread and fresh
+  off-source result; recovery remains read-only until explicit publication.
+
+The website now distinguishes rate limits, database contention/timeouts/schema
+problems, service connection failures, and unexpected worker errors. Railway
+logs include the guild/import IDs, task, stage, and a fixed diagnostic category;
+they omit raw error messages, resource URLs, bot credentials, provider response
+bodies, and database connection strings. A rate-limit label is shown only when
+that error is actually observed, not inferred from stalled counts.
+
+For an existing paused title refresh showing the old generic error, deploy this
+update, reload the saved import, and use **Resume title refresh**. Do not start a
+fresh pass or publish just to resume pending title work. If it stops again, send
+the new diagnostic notice and matching `Resource import` log line.
