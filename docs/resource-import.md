@@ -362,8 +362,9 @@ scan cursors, sent posts, and completed title results are preserved.
 - Permission loss, staff-access loss, schema problems, and unexpected errors stop
   the task immediately. Exhausted temporary retries also stop; the queue remains
   resumable. Manual Pause wins over an in-flight retry and prevents reactivation.
-- Automatic retries apply only to background tasks. Publication attempts with
-  uncertain delivery retain the existing no-blind-resend protections.
+- These background-task retries are separate from read-only scan retries below.
+  Publication attempts with uncertain delivery retain the existing no-blind-resend
+  protections.
 - An interrupted title change checks the same thread and desired title before
   writing again. Cleanup retries reverify the same saved thread and fresh
   off-source result; recovery remains read-only until explicit publication.
@@ -379,3 +380,42 @@ For an existing paused title refresh showing the old generic error, deploy this
 update, reload the saved import, and use **Resume title refresh**. Do not start a
 fresh pass or publish just to resume pending title work. If it stops again, send
 the new diagnostic notice and matching `Resource import` log line.
+
+
+## Forum scan rate-limit recovery
+
+The forum duplicate scan now schedules its own retries for `forum-list`,
+`forum-messages`, and initial `source` history reads. Previously, the saved
+background-task retries did not cover these stages, so a normal Discord rate
+limit paused the import until a moderator clicked Resume again.
+
+- Discord rate limits leave the scan active, waiting until its persisted
+  `next_at` delay expires. Native discord.js millisecond retry/reset delays and
+  raw Discord 429 `retry_after` seconds are respected. Repeated rate limits keep
+  waiting automatically rather than exhausting the three-error budget.
+- Each successful scan batch is spaced by at least five seconds. This is local
+  pacing, not an assumption about Discord's rate limits; provider delays still
+  take precedence when a request is rejected.
+- The scan resumes its last committed thread/message cursor, including after a
+  process restart. It does not clear the index, rescan completed threads, reset
+  title results, or change approved/sent items during the wait.
+- The website shows **waiting to retry** and explains that Resume is unnecessary
+  during a scheduled wait. During `forum-messages`, it also shows the number of
+  completed threads out of those collected for this duplicate check. A thread
+  counts as completed only after all its message pages are read. Publication
+  totals can stay unchanged while this check progresses.
+- Known network/database interruptions get up to three consecutive scan retries,
+  with a minimum 30/60/90-second delay. Successful progress clears the budget.
+  Permission/staff-access failures, invalid pages, schema errors and unexpected
+  errors still pause for investigation. Manual Pause prevents automatic retries,
+  including when it happens during an in-flight request.
+- Automatic scan retries may finish the duplicate check and continue an already
+  explicitly requested publication batch. They never turn a preview-only scan
+  into publication. Forum creation attempts and uncertain delivery retain their
+  existing protections; this change does not blindly resend a create request.
+
+For an existing import paused at `forum-messages` with **Discord rate-limited an
+API request**, deploy this update and click **Resume** once. Subsequent scan rate
+limits wait automatically. Use **Refresh progress** to observe the thread count;
+do not restart the scan, start a new title pass, or re-publish the batch just to
+recover a rate-limit wait. No new environment variables or migration are needed.

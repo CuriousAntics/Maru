@@ -17,9 +17,9 @@ export class ResourceImportError extends Error{constructor(public readonly code:
 export function resourceFailure(error:unknown):{code:string;retryable:boolean;delay:number}{
  if(error instanceof ResourceImportError)return {code:/^[A-Z0-9_]{1,40}$/.test(error.code)?error.code:'WORKER_ERROR',retryable:error.code==='RATE_LIMIT',delay:30};
  if(error instanceof RateLimitError){const ms=Math.max(error.retryAfter||0,error.timeToReset||0,error.sublimitTimeout||0);return {code:'DISCORD_RATE_LIMIT',retryable:true,delay:Number.isFinite(ms)?Math.max(30,Math.ceil(ms/1000)):30};}
- const data=error&&typeof error==='object'?error as {code?:unknown;status?:unknown;name?:unknown;message?:unknown}:{};
+ const data=error&&typeof error==='object'?error as {code?:unknown;status?:unknown;name?:unknown;message?:unknown;retry_after?:unknown;rawError?:{retry_after?:unknown}}:{};
  const code=typeof data.code==='string'||typeof data.code==='number'?String(data.code):'';
- if(code==='429'||data.status===429)return {code:'DISCORD_RATE_LIMIT',retryable:true,delay:30};
+ if(code==='429'||data.status===429){const seconds=data.rawError?.retry_after??data.retry_after;return {code:'DISCORD_RATE_LIMIT',retryable:true,delay:typeof seconds==='number'&&Number.isFinite(seconds)&&seconds>0?Math.min(2147483647,Math.max(30,Math.ceil(seconds))):30};}
  if(['50001','50013'].includes(code))return {code:'PERMISSIONS',retryable:false,delay:0};
  if(['42703','42P01','42883','42601'].includes(code))return {code:'DATABASE_SCHEMA',retryable:false,delay:0};
  if(code==='50035')return {code:'DISCORD_INVALID_REQUEST',retryable:false,delay:0};
@@ -112,7 +112,7 @@ async function recordForumPage(db:PoolClient,run:ResourceImport,messages:APIMess
 async function reconcile(db:PoolClient,run:ResourceImport){
  await db.query(`UPDATE resource_import_items item SET status=CASE WHEN link.marker=item.id THEN 'sent' ELSE 'duplicate' END,thread_id=link.thread_id,error=NULL FROM resource_import_links link WHERE item.guild_id=$1 AND item.import_id=$2 AND link.guild_id=item.guild_id AND link.import_id=item.import_id AND link.url_key=item.url_key AND item.status IN ('pending','approved','unknown','failed')`,[run.guild_id,run.id]);
  const unknown=(await db.query("SELECT 1 FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='unknown'",[run.guild_id,run.id])).rowCount;
- await db.query('UPDATE resource_imports SET phase=$3,paused=$4,error=$5,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2',[run.guild_id,run.id,!run.source_done?'source':run.publishing&&!unknown?'publishing':'review',!!unknown,unknown?'UNCONFIRMED':null]);
+ await db.query('UPDATE resource_imports SET phase=$3,paused=$4,error=$5,retry_attempts=0,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2',[run.guild_id,run.id,!run.source_done?'source':run.publishing&&!unknown?'publishing':'review',!!unknown,unknown?'UNCONFIRMED':null]);
 }
 async function scanIsCurrent(db:PoolClient,run:ResourceImport){
  await postLock(db,run.guild_id);const current=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[run.guild_id,run.id])).rows[0];return !!current&&!current.paused&&current.revision===run.revision&&current.phase===run.phase;
@@ -141,14 +141,14 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
     await postTx(pool,async db=>{
      if(!await scanIsCurrent(db,run))return;
      for(const id of page.ids)await db.query('INSERT INTO resource_import_threads(guild_id,import_id,thread_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[guild,run.id,id]);
-     await db.query('UPDATE resource_imports SET active_listed=TRUE,archive_before=$3,phase=$4,heartbeat=NOW() WHERE guild_id=$1 AND id=$2',[guild,run.id,page.next,run.active_listed&&!page.more?'forum-messages':'forum-list']);
+     await db.query(`UPDATE resource_imports SET active_listed=TRUE,archive_before=$3,phase=$4,heartbeat=NOW(),error=NULL,retry_attempts=0,next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2`,[guild,run.id,page.next,run.active_listed&&!page.more?'forum-messages':'forum-list']);
     });return;
    }
    if(run.phase==='forum-messages'){
     const t=(await pool.query<{thread_id:string;before_id:string|null}>('SELECT thread_id,before_id FROM resource_import_threads WHERE guild_id=$1 AND import_id=$2 AND NOT done ORDER BY thread_id LIMIT 1',[guild,run.id])).rows[0];
     if(!t){await postTx(pool,async db=>{if(await scanIsCurrent(db,run))await reconcile(db,run);});return;}
     const messages=await deps.messages(t.thread_id,t.before_id,run.forum_id),before=validatePage(messages,t.thread_id,t.before_id);
-    await postTx(pool,async db=>{if(!await scanIsCurrent(db,run))return;await recordForumPage(db,run,messages,deps.botId());await db.query('UPDATE resource_import_threads SET before_id=$4,done=$5 WHERE guild_id=$1 AND import_id=$2 AND thread_id=$3',[guild,run.id,t.thread_id,before,!messages.length]);});return;
+    await postTx(pool,async db=>{if(!await scanIsCurrent(db,run))return;await recordForumPage(db,run,messages,deps.botId());await db.query('UPDATE resource_import_threads SET before_id=$4,done=$5 WHERE guild_id=$1 AND import_id=$2 AND thread_id=$3',[guild,run.id,t.thread_id,before,!messages.length]);await db.query("UPDATE resource_imports SET heartbeat=NOW(),error=NULL,retry_attempts=0,next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2",[guild,run.id]);});return;
    }
    if(run.phase==='source'){
     const messages=await deps.messages(run.source_id,run.source_before),before=validatePage(messages,run.source_id,run.source_before);
@@ -159,7 +159,7 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
       await db.query(`INSERT INTO resource_import_items(guild_id,import_id,id,url_key,url,source_message,author_name,author_username,author_id,source_text,source_date,title,tags) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        ON CONFLICT(guild_id,import_id,url_key) DO UPDATE SET source_message=EXCLUDED.source_message,author_name=EXCLUDED.author_name,author_username=EXCLUDED.author_username,author_id=EXCLUDED.author_id,source_text=EXCLUDED.source_text,source_date=EXCLUDED.source_date,title=EXCLUDED.title,tags=EXCLUDED.tags WHERE resource_import_items.status='pending' AND resource_import_items.source_message::numeric>EXCLUDED.source_message::numeric`,[guild,run.id,c.id,c.url_key,c.url,c.source_message,c.author_name,c.author_username,c.author_id,c.source_text,c.source_date,c.title,c.tags]);
      }
-     await db.query('UPDATE resource_imports SET source_before=$3,scanned=scanned+$4,source_done=$5,phase=$6,heartbeat=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2',[guild,run.id,before,messages.length,!messages.length,messages.length?'source':'review']);
+     await db.query(`UPDATE resource_imports SET source_before=$3,scanned=scanned+$4,source_done=$5,phase=$6,heartbeat=NOW(),error=NULL,retry_attempts=0,next_at=NOW()+INTERVAL '5 seconds',revision=revision+1 WHERE guild_id=$1 AND id=$2`,[guild,run.id,before,messages.length,!messages.length,messages.length?'source':'review']);
      if(!messages.length)await reconcile(db,{...run,source_done:true});
     });return;
    }
@@ -208,9 +208,14 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
    }
   }catch(err){
    failed=true;const failure=resourceFailure(err),task=run.title_refresh_active?'titles':run.recovery_active?'recovery':run.cleanup_active?'cleanup':run.resume_task;
-   const attempts=(run.retry_attempts??0)+1,retry=!!task&&failure.retryable&&attempts<=3,delay=Math.max(failure.delay,30*Math.min(attempts,3));
+   // Scan stages only read Discord. Retrying them preserves their committed
+   // cursors and cannot repeat a forum create, even when publishing is requested.
+   const scanning=!task&&['forum-list','forum-messages','source'].includes(run.phase);
+   const rateLimited=failure.code==='DISCORD_RATE_LIMIT'||failure.code==='RATE_LIMIT';
+   const attempts=(run.retry_attempts??0)+1,retry=failure.retryable&&(scanning&&(rateLimited||attempts<=3)||!!task&&attempts<=3),delay=Math.max(failure.delay,30*Math.min(attempts,3));
    let changed=false;
-   if(retry)changed=!!(await pool.query("UPDATE resource_imports SET paused=TRUE,resume_task=$5,error=$3,retry_attempts=$6,next_at=NOW()+$7::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4",[guild,run.id,failure.code,run.revision,task,attempts,delay])).rowCount;
+   if(retry&&scanning)changed=!!(await pool.query("UPDATE resource_imports SET error=$3,retry_attempts=$5,next_at=NOW()+$6::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4 AND NOT paused",[guild,run.id,failure.code,run.revision,Math.min(attempts,4),delay])).rowCount;
+   else if(retry)changed=!!(await pool.query("UPDATE resource_imports SET paused=TRUE,resume_task=$5,error=$3,retry_attempts=$6,next_at=NOW()+$7::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4",[guild,run.id,failure.code,run.revision,task,attempts,delay])).rowCount;
    else changed=!!(await pool.query('UPDATE resource_imports SET paused=TRUE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=$5,retry_attempts=$6,error=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$4',[guild,run.id,failure.code,run.revision,task,Math.min(attempts,4)])).rowCount;
    if(changed)console.error(`Resource import ${retry?'retry scheduled':'paused'}; guild=${guild}; import=${run.id}; task=${task??run.phase}; stage=${stage}; code=${failure.code}.`);
   }finally{if(!failed&&(run.retry_attempts??0)>0)await pool.query('UPDATE resource_imports SET retry_attempts=0,error=NULL WHERE guild_id=$1 AND id=$2 AND revision=$3',[guild,run.id,run.revision]);}
