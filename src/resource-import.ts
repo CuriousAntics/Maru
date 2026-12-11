@@ -8,11 +8,11 @@ import type {PostStaff} from './announcements.js';
 import {authorizeCommunity} from './community-settings.js';
 import {getStaffAccess} from './staff-access.js';
 import {digest} from './web-security.js';
-import {resourceUrls,resourceCandidate} from './resource-links.js';
+import {resourceUrls,resourceCandidate,excludedResourceReason,isModoResource} from './resource-links.js';
 import type {ResourceItem,ResourceTag} from './resource-links.js';
-export type ResourceImport={guild_id:string;id:string;source_id:string;forum_id:string;actor_id:string;phase:string;paused:boolean;publishing:boolean;source_done:boolean;active_listed:boolean;archive_before:string|null;source_before:string|null;revision:number;scanned:string;error:string|null;cleanup_active:boolean;recovery_active:boolean;title_refresh_active:boolean;resume_task:'titles'|'cleanup'|'recovery'|null;retry_attempts:number};
+export type ResourceImport={guild_id:string;id:string;source_id:string;forum_id:string;actor_id:string;phase:string;paused:boolean;publishing:boolean;source_done:boolean;active_listed:boolean;archive_before:string|null;source_before:string|null;revision:number;scanned:string;error:string|null;cleanup_active:boolean;recovery_active:boolean;title_refresh_active:boolean;archive_active:boolean;modo_active:boolean;resume_task:'titles'|'cleanup'|'recovery'|'archive'|'modo'|null;retry_attempts:number};
 export type ImportResources={sourceName:string;forumName:string;tags:ResourceTag[];requiresTag:boolean};
-export type ResourceDependencies={readTitle?:(url:string)=>Promise<ResourceLinkCheck>;renameImported?:(run:ResourceImport,item:ResourceItem,title:string,isCurrent:()=>Promise<boolean>)=>Promise<{state:'updated'|'unchanged'|'manual'|'missing';title?:string}>;removeImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>,allowDelete?:boolean)=>Promise<'removed'|'missing'|'kept'>;checkLink:(url:string)=>Promise<ResourceLinkCheck>;botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
+export type ResourceDependencies={removeModoImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'removed'|'missing'|'kept'>;archiveImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'archived'|'missing'>;readTitle?:(url:string)=>Promise<ResourceLinkCheck>;renameImported?:(run:ResourceImport,item:ResourceItem,title:string,isCurrent:()=>Promise<boolean>)=>Promise<{state:'updated'|'unchanged'|'manual'|'missing';title?:string}>;removeImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>,allowDelete?:boolean)=>Promise<'removed'|'missing'|'kept'>;checkLink:(url:string)=>Promise<ResourceLinkCheck>;botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
 export class ResourceImportError extends Error{constructor(public readonly code:string){super(code);}}
 export function resourceFailure(error:unknown):{code:string;retryable:boolean;delay:number}{
  if(error instanceof ResourceImportError)return {code:/^[A-Z0-9_]{1,40}$/.test(error.code)?error.code:'WORKER_ERROR',retryable:error.code==='RATE_LIMIT',delay:30};
@@ -22,6 +22,7 @@ export function resourceFailure(error:unknown):{code:string;retryable:boolean;de
  if(code==='429'||data.status===429){const seconds=data.rawError?.retry_after??data.retry_after;return {code:'DISCORD_RATE_LIMIT',retryable:true,delay:typeof seconds==='number'&&Number.isFinite(seconds)&&seconds>0?Math.min(2147483647,Math.max(30,Math.ceil(seconds))):30};}
  if(['50001','50013'].includes(code))return {code:'PERMISSIONS',retryable:false,delay:0};
  if(['42703','42P01','42883','42601'].includes(code))return {code:'DATABASE_SCHEMA',retryable:false,delay:0};
+ if(code==='160006'||code==='160007')return {code:'THREAD_CAPACITY',retryable:false,delay:0};
  if(code==='50035')return {code:'DISCORD_INVALID_REQUEST',retryable:false,delay:0};
  if(code==='10003')return {code:'DISCORD_CHANNEL_UNAVAILABLE',retryable:false,delay:0};
  if(['55P03','40P01','40001'].includes(code)||error instanceof AnnouncementError&&code==='BUSY')return {code:'DATABASE_BUSY',retryable:true,delay:30};
@@ -37,8 +38,8 @@ async function refresh(db:PoolClient,guild:string,id:string,publishing:boolean){
  await db.query('UPDATE resource_import_threads SET done=FALSE,before_id=NULL WHERE guild_id=$1 AND import_id=$2',[guild,id]);
  await db.query("UPDATE resource_imports SET phase='forum-list',publishing=$3,paused=FALSE,resume_task=NULL,retry_attempts=0,active_listed=FALSE,archive_before=NULL,error=NULL,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2",[guild,id,publishing]);
 }
-export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff&{id:string;revision:number;action:'start'|'pause'|'resume'|'refresh'|'publish'|'publish_all'|'edit'|'skip'|'cleanup'|'recover'|'titles';source?:string;forum?:string;itemId?:string;itemRevision?:number;title?:string;tags?:string[];confirmation?:string;deps:ResourceDependencies}){
- if(!postUuid(i.id)||!Number.isInteger(i.revision)||i.revision<0||!['start','pause','resume','refresh','publish','publish_all','edit','skip','cleanup','recover','titles'].includes(i.action))throw new ResourceImportError('INPUT');
+export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff&{id:string;revision:number;action:'start'|'pause'|'resume'|'refresh'|'publish'|'publish_all'|'edit'|'skip'|'cleanup'|'recover'|'titles'|'archive'|'modo';source?:string;forum?:string;itemId?:string;itemRevision?:number;title?:string;tags?:string[];confirmation?:string;deps:ResourceDependencies}){
+ if(!postUuid(i.id)||!Number.isInteger(i.revision)||i.revision<0||!['start','pause','resume','refresh','publish','publish_all','edit','skip','cleanup','recover','titles','archive','modo'].includes(i.action))throw new ResourceImportError('INPUT');
  return postTx(pool,async db=>{
   await authorizeCommunity(db,i);
   const run=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[i.guildId,i.id])).rows[0];
@@ -51,9 +52,20 @@ export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff
    await db.query('INSERT INTO resource_imports(guild_id,id,source_id,forum_id,actor_id) VALUES($1,$2,$3,$4,$5)',[i.guildId,i.id,i.source,i.forum,i.actorId]);
   }else{
    if(!run)throw new ResourceImportError('NOT_FOUND');if(i.action!=='pause'&&run.revision!==i.revision)throw new ResourceImportError('STALE');
-   if((run.cleanup_active||run.recovery_active||run.title_refresh_active)&&i.action!=='pause')throw new ResourceImportError('BUSY');
-   if(i.action==='pause')await db.query(`UPDATE resource_imports SET paused=TRUE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=CASE WHEN title_refresh_active THEN 'titles' WHEN cleanup_active THEN 'cleanup' WHEN recovery_active THEN 'recovery' ELSE resume_task END,retry_attempts=0,revision=revision+1 WHERE guild_id=$1 AND id=$2`,[i.guildId,i.id]);
-   else if(i.action==='titles'){
+   if((run.modo_active||run.archive_active||run.cleanup_active||run.recovery_active||run.title_refresh_active)&&i.action!=='pause')throw new ResourceImportError('BUSY');
+   if(i.action==='pause')await db.query(`UPDATE resource_imports SET paused=TRUE,modo_active=FALSE,archive_active=FALSE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=CASE WHEN modo_active THEN 'modo' WHEN archive_active THEN 'archive' WHEN title_refresh_active THEN 'titles' WHEN cleanup_active THEN 'cleanup' WHEN recovery_active THEN 'recovery' ELSE resume_task END,retry_attempts=0,revision=revision+1 WHERE guild_id=$1 AND id=$2`,[i.guildId,i.id]);
+   else if(i.action==='modo'){
+    if(!run.paused||!run.source_done)throw new ResourceImportError('CLEANUP_PAUSE');
+    if(!i.deps.removeModoImported)throw new ResourceImportError('MODO_UNAVAILABLE');
+    const candidates=(await db.query<ResourceItem>("SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='sent' AND thread_id IS NOT NULL",[i.guildId,i.id])).rows.filter(item=>isModoResource(item.title,item.url));
+    await db.query("UPDATE resource_import_items SET modo_state=CASE WHEN modo_state='removing' THEN 'removing' ELSE 'pending' END,modo_reason=NULL WHERE guild_id=$1 AND import_id=$2 AND id=ANY($3::uuid[]) AND status='sent'",[i.guildId,i.id,candidates.map(item=>item.id)]);
+    await db.query("UPDATE resource_imports SET modo_active=TRUE,resume_task='modo',retry_attempts=0,actor_id=$3,error=NULL,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2",[i.guildId,i.id,i.actorId]);
+   }else if(i.action==='archive'){
+    if(!run.paused||!run.source_done)throw new ResourceImportError('CLEANUP_PAUSE');
+    if(!i.deps.archiveImported)throw new ResourceImportError('ARCHIVE_UNAVAILABLE');
+    await db.query("UPDATE resource_import_items SET archive_state=CASE WHEN archive_state='archiving' THEN 'archiving' ELSE 'pending' END,archive_reason=NULL WHERE guild_id=$1 AND import_id=$2 AND status='sent' AND thread_id IS NOT NULL",[i.guildId,i.id]);
+    await db.query("UPDATE resource_imports SET archive_active=TRUE,resume_task='archive',retry_attempts=0,actor_id=$3,error=NULL,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2",[i.guildId,i.id,i.actorId]);
+   }else if(i.action==='titles'){
     if(!run.paused||!run.source_done)throw new ResourceImportError('CLEANUP_PAUSE');
     await db.query("UPDATE resource_import_items SET title_job_state=CASE WHEN title_job_state='sending' THEN 'sending' ELSE 'pending' END,title_job_reason=NULL WHERE guild_id=$1 AND import_id=$2 AND NOT title_manual AND status IN ('pending','approved','failed','sent')",[i.guildId,i.id]);
     await db.query(`UPDATE resource_imports SET title_refresh_active=TRUE,resume_task='titles',retry_attempts=0,actor_id=$3,error=NULL,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2`,[i.guildId,i.id,i.actorId]);
@@ -78,7 +90,7 @@ export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff
    }else if(i.action==='resume'){
     if((await db.query("SELECT 1 FROM resource_imports WHERE guild_id=$1 AND id<>$2 AND NOT paused AND phase NOT IN ('review','completed')",[i.guildId,i.id])).rowCount)throw new ResourceImportError('BUSY');
     if(run.resume_task){
-     await db.query('UPDATE resource_imports SET paused=TRUE,title_refresh_active=$4,cleanup_active=$5,recovery_active=$6,retry_attempts=0,error=NULL,next_at=NOW(),actor_id=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2',[i.guildId,i.id,i.actorId,run.resume_task==='titles',run.resume_task==='cleanup',run.resume_task==='recovery']);
+     await db.query('UPDATE resource_imports SET paused=TRUE,title_refresh_active=$4,cleanup_active=$5,recovery_active=$6,archive_active=$7,modo_active=$8,retry_attempts=0,error=NULL,next_at=NOW(),actor_id=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2',[i.guildId,i.id,i.actorId,run.resume_task==='titles',run.resume_task==='cleanup',run.resume_task==='recovery',run.resume_task==='archive',run.resume_task==='modo']);
     }else{
      if((await db.query("SELECT 1 FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status IN ('sending','unknown')",[i.guildId,i.id])).rowCount)throw new ResourceImportError('UNKNOWN');
      await db.query('UPDATE resource_imports SET paused=FALSE,retry_attempts=0,error=NULL,next_at=NOW(),actor_id=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2',[i.guildId,i.id,i.actorId]);
@@ -127,11 +139,16 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
    const stranded=(await db.query<{import_id:string}>("UPDATE resource_import_items SET status='unknown',error='UNCONFIRMED' WHERE guild_id=$1 AND status='sending' RETURNING import_id",[guild])).rows;
    for(const item of stranded)await db.query("UPDATE resource_imports SET paused=TRUE,error='UNCONFIRMED',revision=revision+1 WHERE guild_id=$1 AND id=$2",[guild,item.import_id]);
   });
-  const run=(await pool.query<ResourceImport>("SELECT * FROM resource_imports WHERE guild_id=$1 AND (cleanup_active OR recovery_active OR title_refresh_active OR NOT paused AND phase NOT IN ('review','completed')) AND next_at<=NOW() ORDER BY created_at,id LIMIT 1",[guild])).rows[0];if(!run)return;
+  const run=(await pool.query<ResourceImport>("SELECT * FROM resource_imports WHERE guild_id=$1 AND (modo_active OR archive_active OR cleanup_active OR recovery_active OR title_refresh_active OR NOT paused AND phase NOT IN ('review','completed')) AND next_at<=NOW() ORDER BY created_at,id LIMIT 1",[guild])).rows[0];if(!run)return;
   let failed=false,stage='staff-access';
   try{
    const roles=await deps.readRoles(run.actor_id);if(!roles||await getStaffAccess(pool,guild,run.actor_id,roles)!=='admin')throw new ResourceImportError('STAFF_REQUIRED');
-   stage='channel-inspection';const r=await deps.inspect(run.source_id,run.forum_id);stage=run.title_refresh_active?'titles':run.recovery_active?'recovery':run.cleanup_active?'cleanup':run.phase;
+   stage='channel-inspection';const r=await deps.inspect(run.source_id,run.forum_id);stage=run.modo_active?'modo':run.archive_active?'archive':run.title_refresh_active?'titles':run.recovery_active?'recovery':run.cleanup_active?'cleanup':run.phase;
+   if(run.modo_active){await stepResourcePostTask(pool,run,deps,true);return;}
+   if(run.archive_active){await stepResourcePostTask(pool,run,deps);return;}
+   // Drain confirmed imported posts before any new forum creation. A failed
+   // archive retries the same saved thread; it never repeats a create request.
+   if(!run.paused&&run.publishing&&(await pool.query("SELECT 1 FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='sent' AND archive_state IN ('unchecked','pending','archiving') LIMIT 1",[guild,run.id])).rowCount){stage='archive';await stepResourcePostTask(pool,run,deps);return;}
    if(run.title_refresh_active){await stepResourceTitles(pool,run,deps);return;}
    if(run.recovery_active){await stepResourceRecovery(pool,run,deps);return;}
    if(run.cleanup_active){await stepResourceCleanup(pool,run,deps);return;}
@@ -156,8 +173,8 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
      if(!await scanIsCurrent(db,run))return;
      for(const m of messages.filter(isHuman))for(const link of resourceUrls(m.content)){
       const c=resourceCandidate(m,link,r.tags);
-      await db.query(`INSERT INTO resource_import_items(guild_id,import_id,id,url_key,url,source_message,author_name,author_username,author_id,source_text,source_date,title,tags) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       ON CONFLICT(guild_id,import_id,url_key) DO UPDATE SET source_message=EXCLUDED.source_message,author_name=EXCLUDED.author_name,author_username=EXCLUDED.author_username,author_id=EXCLUDED.author_id,source_text=EXCLUDED.source_text,source_date=EXCLUDED.source_date,title=EXCLUDED.title,tags=EXCLUDED.tags WHERE resource_import_items.status='pending' AND resource_import_items.source_message::numeric>EXCLUDED.source_message::numeric`,[guild,run.id,c.id,c.url_key,c.url,c.source_message,c.author_name,c.author_username,c.author_id,c.source_text,c.source_date,c.title,c.tags]);
+      await db.query(`INSERT INTO resource_import_items(guild_id,import_id,id,url_key,url,source_message,author_name,author_username,author_id,source_text,source_date,title,tags,status,error) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       ON CONFLICT(guild_id,import_id,url_key) DO UPDATE SET source_message=EXCLUDED.source_message,author_name=EXCLUDED.author_name,author_username=EXCLUDED.author_username,author_id=EXCLUDED.author_id,source_text=EXCLUDED.source_text,source_date=EXCLUDED.source_date,title=EXCLUDED.title,tags=EXCLUDED.tags,status=EXCLUDED.status,error=EXCLUDED.error WHERE resource_import_items.status='pending' AND resource_import_items.source_message::numeric>EXCLUDED.source_message::numeric`,[guild,run.id,c.id,c.url_key,c.url,c.source_message,c.author_name,c.author_username,c.author_id,c.source_text,c.source_date,c.title,c.tags,excludedResourceReason(c.title,c.url)?'skipped':'pending',excludedResourceReason(c.title,c.url)]);
      }
      await db.query(`UPDATE resource_imports SET source_before=$3,scanned=scanned+$4,source_done=$5,phase=$6,heartbeat=NOW(),error=NULL,retry_attempts=0,next_at=NOW()+INTERVAL '5 seconds',revision=revision+1 WHERE guild_id=$1 AND id=$2`,[guild,run.id,before,messages.length,!messages.length,messages.length?'source':'review']);
      if(!messages.length)await reconcile(db,{...run,source_done:true});
@@ -167,6 +184,13 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
     const unknown=(await pool.query("SELECT 1 FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='unknown'",[guild,run.id])).rowCount;if(unknown)throw new ResourceImportError('UNCONFIRMED');
     const item=(await pool.query<ResourceItem>("SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='approved' ORDER BY source_message::numeric,id LIMIT 1",[guild,run.id])).rows[0];
     if(!item){await pool.query("UPDATE resource_imports SET phase='completed',publishing=FALSE,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$3 AND NOT paused AND phase='publishing'",[guild,run.id,run.revision]);return;}
+    const exclusion=excludedResourceReason(item.title,item.url);
+    if(exclusion){
+     await postTx(pool,async db=>{if(!await scanIsCurrent(db,run))return;
+      await db.query("UPDATE resource_import_items SET status='skipped',error=$5,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND status='approved' AND revision=$4",[guild,run.id,item.id,item.revision,exclusion]);
+      await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_PLATFORM_SKIPPED',{import_id:run.id,item_id:item.id});
+     });return;
+    }
     if(!validResourceTags(item.tags,r)){await pool.query("UPDATE resource_import_items SET status='failed',error='TAGS_CHANGED' WHERE guild_id=$1 AND id=$2",[guild,item.id]);throw new ResourceImportError('TAGS_CHANGED');}
     // Existing approvals (including an import resumed after deployment) must pass
     // a fresh check. Network work stays outside the transaction and sending claim.
@@ -174,14 +198,15 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
     try{check=await deps.checkLink(item.url);}catch{check={state:'review',reason:'NETWORK_OR_TLS',httpStatus:null};}
     if(!check||!['working','broken','review'].includes(check.state)||check.state==='working'&&!(Number.isInteger(check.httpStatus)&&Number(check.httpStatus)>=200&&Number(check.httpStatus)<300))check={state:'review',reason:'INVALID_CHECK',httpStatus:null};
     const pageTitle=!item.title_manual&&typeof check.title==='string'?titleText(check.title):'';
+    const checkedExclusion=excludedResourceReason(pageTitle||item.title,item.url);
     const allowed=await postTx(pool,async db=>{
      if(!await scanIsCurrent(db,run))return false;
-     const updated=await db.query(`UPDATE resource_import_items SET link_state=$5,link_reason=$6,link_http_status=$7,link_checked_at=NOW(),title=CASE WHEN NOT title_manual AND $10::text IS NOT NULL THEN $10 ELSE title END,status=$8,error=$9,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND revision=$4 AND status='approved'`,[guild,run.id,item.id,item.revision,check.state,/^[A-Z0-9_]{1,40}$/.test(check.reason)?check.reason:'INVALID_CHECK',Number.isInteger(check.httpStatus)&&Number(check.httpStatus)>=100&&Number(check.httpStatus)<=599?check.httpStatus:null,check.state==='working'?'approved':check.state==='broken'?'skipped':'failed',check.state==='working'?null:check.state==='broken'?(check.reason==='OFF_SOURCE_REDIRECT'?'LINK_SOURCE':'LINK_BROKEN'):'LINK_REVIEW',pageTitle||null]);
+     const updated=await db.query(`UPDATE resource_import_items SET link_state=$5,link_reason=$6,link_http_status=$7,link_checked_at=NOW(),title=CASE WHEN NOT title_manual AND $10::text IS NOT NULL THEN $10 ELSE title END,status=$8,error=$9,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND revision=$4 AND status='approved'`,[guild,run.id,item.id,item.revision,check.state,/^[A-Z0-9_]{1,40}$/.test(check.reason)?check.reason:'INVALID_CHECK',Number.isInteger(check.httpStatus)&&Number(check.httpStatus)>=100&&Number(check.httpStatus)<=599?check.httpStatus:null,checkedExclusion?'skipped':check.state==='working'?'approved':check.state==='broken'?'skipped':'failed',checkedExclusion|| (check.state==='working'?null:check.state==='broken'?(check.reason==='OFF_SOURCE_REDIRECT'?'LINK_SOURCE':'LINK_BROKEN'):'LINK_REVIEW'),pageTitle||null]);
      if(!updated.rowCount)return false;
      if(pageTitle)item.title=pageTitle;
      await db.query("UPDATE resource_imports SET next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2",[guild,run.id]);
      await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_LINK_CHECK',{import_id:run.id,item_id:item.id,state:check.state});
-     return check.state==='working';
+     return check.state==='working'&&!checkedExclusion;
     });if(!allowed)return;
     let claimed=false;
     await postTx(pool,async db=>{await postLock(db,guild);const current=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,run.id])).rows[0];if(!current||current.paused||current.revision!==run.revision||current.phase!=='publishing')return;
@@ -198,16 +223,16 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
      const roles=await deps.readRoles(run.actor_id);if(!roles||await getStaffAccess(pool,guild,run.actor_id,roles)!=='admin')throw new ResourceImportError('STAFF_REQUIRED');
      const current=(await pool.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,run.id])).rows[0];if(current?.paused||current?.revision!==run.revision)throw new ResourceImportError('PAUSED');
      dispatched=true;thread=await deps.create(run,item);if(!postId(thread))throw new Error('INVALID_THREAD');status='sent';
-    }catch(err){const code=err instanceof ResourceImportError?err.code:err&&typeof err==='object'&&'code'in err?String(err.code):'';if(err instanceof ResourceImportError)failure=err.code;if(!dispatched||err instanceof ResourceImportError||['10003','50001','50013','50035','40058'].includes(code))status='failed';}
+    }catch(err){const code=err instanceof ResourceImportError?err.code:err&&typeof err==='object'&&'code'in err?String(err.code):'';if(err instanceof ResourceImportError)failure=err.code;if(code==='160006'||code==='160007'){status='approved';failure='THREAD_CAPACITY';}else if(!dispatched||err instanceof ResourceImportError||['10003','50001','50013','50035','40058'].includes(code))status='failed';}
     await postTx(pool,async db=>{
-     await db.query('UPDATE resource_import_items SET status=$3,thread_id=$4,error=$5 WHERE guild_id=$1 AND id=$2',[guild,item.id,status,thread,status==='sent'?null:status==='unknown'?'UNCONFIRMED':failure]);
+     await db.query(`UPDATE resource_import_items SET status=$3,thread_id=$4,error=$5,archive_state=CASE WHEN $3='sent' THEN 'pending' ELSE archive_state END WHERE guild_id=$1 AND id=$2`,[guild,item.id,status,thread,status==='sent'?null:status==='unknown'?'UNCONFIRMED':failure]);
      if(status==='sent')await db.query('INSERT INTO resource_import_links(guild_id,import_id,url_key,thread_id,marker) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',[guild,run.id,item.url_key,thread,item.id]);
      await db.query('UPDATE resource_imports SET paused=paused OR $3,error=$4,next_at=NOW()+INTERVAL \'5 seconds\' WHERE guild_id=$1 AND id=$2',[guild,run.id,status!=='sent',status==='sent'?null:status==='unknown'?'UNCONFIRMED':failure]);
      await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_RESULT',{import_id:run.id,item_id:item.id,status,thread_id:thread});
     });
    }
   }catch(err){
-   failed=true;const failure=resourceFailure(err),task=run.title_refresh_active?'titles':run.recovery_active?'recovery':run.cleanup_active?'cleanup':run.resume_task;
+   failed=true;const failure=resourceFailure(err),task=stage==='modo'||run.modo_active?'modo':stage==='archive'||run.archive_active?'archive':run.title_refresh_active?'titles':run.recovery_active?'recovery':run.cleanup_active?'cleanup':run.resume_task;
    // Scan stages only read Discord. Retrying them preserves their committed
    // cursors and cannot repeat a forum create, even when publishing is requested.
    const scanning=!task&&['forum-list','forum-messages','source'].includes(run.phase);
@@ -215,8 +240,8 @@ export async function stepResourceImport(pool:Pick<Pool,'query'|'connect'>,guild
    const attempts=(run.retry_attempts??0)+1,retry=failure.retryable&&(scanning&&(rateLimited||attempts<=3)||!!task&&attempts<=3),delay=Math.max(failure.delay,30*Math.min(attempts,3));
    let changed=false;
    if(retry&&scanning)changed=!!(await pool.query("UPDATE resource_imports SET error=$3,retry_attempts=$5,next_at=NOW()+$6::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4 AND NOT paused",[guild,run.id,failure.code,run.revision,Math.min(attempts,4),delay])).rowCount;
-   else if(retry)changed=!!(await pool.query("UPDATE resource_imports SET paused=TRUE,resume_task=$5,error=$3,retry_attempts=$6,next_at=NOW()+$7::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4",[guild,run.id,failure.code,run.revision,task,attempts,delay])).rowCount;
-   else changed=!!(await pool.query('UPDATE resource_imports SET paused=TRUE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=$5,retry_attempts=$6,error=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$4',[guild,run.id,failure.code,run.revision,task,Math.min(attempts,4)])).rowCount;
+   else if(retry)changed=!!(await pool.query("UPDATE resource_imports SET paused=TRUE,archive_active=archive_active OR $5='archive',modo_active=modo_active OR $5='modo',resume_task=$5,error=$3,retry_attempts=$6,next_at=NOW()+$7::int*INTERVAL '1 second' WHERE guild_id=$1 AND id=$2 AND revision=$4",[guild,run.id,failure.code,run.revision,task,attempts,delay])).rowCount;
+   else changed=!!(await pool.query('UPDATE resource_imports SET paused=TRUE,modo_active=FALSE,archive_active=FALSE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=$5,retry_attempts=$6,error=$3,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$4',[guild,run.id,failure.code,run.revision,task,Math.min(attempts,4)])).rowCount;
    if(changed)console.error(`Resource import ${retry?'retry scheduled':'paused'}; guild=${guild}; import=${run.id}; task=${task??run.phase}; stage=${stage}; code=${failure.code}.`);
   }finally{if(!failed&&(run.retry_attempts??0)>0)await pool.query('UPDATE resource_imports SET retry_attempts=0,error=NULL WHERE guild_id=$1 AND id=$2 AND revision=$3',[guild,run.id,run.revision]);}
  }finally{if(held)try{const r=await lock.query<{unlocked:boolean}>("SELECT pg_advisory_unlock(hashtext($1),hashtext('resource-import')) AS unlocked",[guild]);if(!r.rows[0]?.unlocked)discard=true;}catch{discard=true;}lock.release(discard?new Error('Resource import lock unavailable'):undefined);}
@@ -312,5 +337,37 @@ async function stepResourceTitles(pool:Pick<Pool,'query'|'connect'>,run:Resource
  await postTx(pool,async db=>{
   const changed=await db.query(`UPDATE resource_import_items SET title_job_state=$4,title_job_reason=$5,title=$6,title_manual=title_manual OR $7,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND title_job_state='sending' AND title_job_previous=$8 AND title_job_title=$9`,[guild,run.id,item.id,state,reason,actual,state==='manual',previous,proposed]);
   if(changed.rowCount)await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_TITLE_RESULT',{import_id:run.id,item_id:item.id,state,thread_id:item.thread_id});
+ });
+}
+
+async function stepResourcePostTask(pool:Pick<Pool,'query'|'connect'>,run:ResourceImport,deps:ResourceDependencies,modo=false){
+ const guild=run.guild_id,mode=modo?'modo':'archive',active=modo?'modo_active':'archive_active',stateColumn=modo?'modo_state':'archive_state',reasonColumn=modo?'modo_reason':'archive_reason',checkedColumn=modo?'modo_checked_at':'archive_checked_at';
+ const inFlight=modo?'removing':'archiving',states=modo?['pending','removing']:['unchecked','pending','archiving'];
+ const item=(await pool.query<ResourceItem>(`SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='sent' AND ${stateColumn}=ANY($3::text[]) ORDER BY source_message::numeric,id LIMIT 1`,[guild,run.id,states])).rows[0];
+ if(!item){if(run[active])await pool.query(`UPDATE resource_imports SET ${active}=FALSE,resume_task=NULL,retry_attempts=0,error=NULL,revision=revision+1 WHERE guild_id=$1 AND id=$2 AND revision=$3`,[guild,run.id,run.revision]);return;}
+ if(modo?!deps.removeModoImported:!deps.archiveImported)throw new ResourceImportError(modo?'MODO_UNAVAILABLE':'ARCHIVE_UNAVAILABLE');
+ const live=async(db:Pick<Pool,'query'>)=>{const row=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,run.id])).rows[0];return !!row&&row.revision===run.revision&&(run[active]?row.paused&&row[active]:!row.paused&&row.publishing);};
+ const claimed=await postTx(pool,async db=>{
+  await postLock(db,guild);if(!await live(db))return false;
+  const changed=await db.query(`UPDATE resource_import_items SET ${stateColumn}=$5,${reasonColumn}=NULL WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND status='sent' AND thread_id=$4 AND ${stateColumn}=ANY($6::text[])`,[guild,run.id,item.id,item.thread_id,inFlight,states]);
+  if(!changed.rowCount)return false;
+  await postAudit(db,guild,run.actor_id,modo?'RESOURCE_IMPORT_MODO_DISPATCH':'RESOURCE_IMPORT_ARCHIVE_DISPATCH',{import_id:run.id,item_id:item.id,thread_id:item.thread_id});return true;
+ });if(!claimed)return;
+ let state:string,reason:string|null=null;
+ try{
+  const current=async()=>{const roles=await deps.readRoles(run.actor_id);return !!roles&&await getStaffAccess(pool,guild,run.actor_id,roles)==='admin'&&await live(pool);};
+  if(modo){
+   if(!isModoResource(item.title,item.url))state='kept';
+   else{const removed=await deps.removeModoImported!(run,item,current);if(!['removed','missing','kept'].includes(removed))throw Error('UNCONFIRMED_DELETE');state=removed==='missing'?'removed':removed;}
+  }else{state=await deps.archiveImported!(run,item,current);if(state!=='archived'&&state!=='missing')throw Error('UNCONFIRMED_ARCHIVE');}
+ }catch(error){
+  if(error instanceof ResourceImportError&&['THREAD_SCOPE','ARCHIVE_OWNERSHIP','MODO_OWNERSHIP'].includes(error.code)){state='held';reason=error.code;}
+  else throw error;
+ }
+ await postTx(pool,async db=>{
+  await db.query(`UPDATE resource_import_items SET ${stateColumn}=$4,${reasonColumn}=$5,${checkedColumn}=NOW(),status=CASE WHEN $7::boolean AND $4='removed' THEN 'skipped' ELSE status END,error=CASE WHEN $7::boolean AND $4='removed' THEN 'LINK_MODO' ELSE error END,revision=revision+CASE WHEN $7::boolean THEN 1 ELSE 0 END WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND status='sent' AND thread_id=$6 AND ${stateColumn}=$8`,[guild,run.id,item.id,state,reason,item.thread_id,modo,inFlight]);
+  if(modo&&state==='removed')await db.query('DELETE FROM resource_import_links WHERE guild_id=$1 AND import_id=$2 AND marker=$3 AND thread_id=$4',[guild,run.id,item.id,item.thread_id]);
+  await postAudit(db,guild,run.actor_id,modo?'RESOURCE_IMPORT_MODO_RESULT':'RESOURCE_IMPORT_ARCHIVE_RESULT',{import_id:run.id,item_id:item.id,thread_id:item.thread_id,state});
+  await db.query("UPDATE resource_imports SET next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2 AND revision=$3",[guild,run.id,run.revision]);
  });
 }

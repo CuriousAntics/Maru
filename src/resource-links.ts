@@ -2,7 +2,17 @@ import {randomUUID} from 'node:crypto';
 import {digest} from './web-security.js';
 import type {APIMessage,RESTPostAPIGuildForumThreadsJSONBody} from 'discord.js';
 export type ResourceTag={id:string;name:string;moderated?:boolean};
-export type ResourceItem={id:string;guild_id:string;import_id:string;url_key:string;url:string;source_message:string;author_name:string;author_username:string;author_id:string;source_text:string;source_date:string;title:string;tags:string[];revision:number;status:string;thread_id:string|null;error:string|null;title_manual?:boolean;title_job_state?:string;title_job_previous?:string|null;title_job_title?:string|null;title_job_reason?:string|null;recovery_state?:string;recovery_reason?:string|null;cleanup_state?:string;cleanup_reason?:string|null;link_state?:string;link_reason?:string|null;link_http_status?:number|null;link_checked_at?:Date|string|null};
+export type ResourceItem={id:string;guild_id:string;import_id:string;url_key:string;url:string;source_message:string;author_name:string;author_username:string;author_id:string;source_text:string;source_date:string;title:string;tags:string[];revision:number;status:string;thread_id:string|null;error:string|null;modo_state?:string;modo_reason?:string|null;archive_state?:string;archive_reason?:string|null;title_manual?:boolean;title_job_state?:string;title_job_previous?:string|null;title_job_title?:string|null;title_job_reason?:string|null;recovery_state?:string;recovery_reason?:string|null;cleanup_state?:string;cleanup_reason?:string|null;link_state?:string;link_reason?:string|null;link_http_status?:number|null;link_checked_at?:Date|string|null};
+export function isModoResource(title:string,url:string):boolean{
+ let decoded=url;try{decoded=decodeURIComponent(url);}catch{}
+ return /(?:^|[^a-z0-9])modo(?:[ -]?\d{1,4}(?:\.\d+)?)?(?=$|[^a-z0-9])/i.test(title.normalize('NFKC')+'\n'+decoded);
+}
+export function excludedResourceReason(title:string,url:string):string|null{return excludedResourcePlatform(url)?'LINK_PLATFORM':isModoResource(title,url)?'LINK_MODO':null;}
+export function excludedResourcePlatform(value:string):string|null{
+ try{const u=new URL(value);if(!['http:','https:'].includes(u.protocol))return null;const host=u.hostname.toLowerCase().replace(/\.$/,'');
+  for(const [name,domains]of [['Facebook',['facebook.com','fb.watch','fb.com']],['Twitch',['twitch.tv']],['ArtStation',['artstation.com']]] as const)if(domains.some(domain=>host===domain||host.endsWith('.'+domain)))return name;
+ }catch{}return null;
+}
 export function resourceKey(value:string):string|null{
  try{
   const u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||value.length>2000)return null;

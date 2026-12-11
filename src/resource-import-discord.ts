@@ -4,7 +4,7 @@ import {postId} from './announcements.js';
 import {ResourceImportError} from './resource-import.js';
 import type {ResourceDependencies} from './resource-import.js';
 import {checkResourceLinkWithTitles} from './resource-link-check.js';
-import {resourcePost,importMarker} from './resource-links.js';
+import {resourcePost,importMarker,isModoResource} from './resource-links.js';
 export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>&Partial<Pick<REST,'delete'|'patch'>>):ResourceDependencies{
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
@@ -58,6 +58,35 @@ export function resourceImportDependencies(client:Client,guildId:string,token:st
    if(!await isCurrent())throw new ResourceImportError('PAUSED');
    try{await rest.delete(route,{reason:'Resource import: off-source redirect cleanup',signal:AbortSignal.timeout(15000)});}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
    return 'removed';
+  },
+  removeModoImported:async(run,item,isCurrent)=>{
+   if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||item.status!=='sent'||!postId(item.thread_id??'')||!isModoResource(item.title,item.url))throw new ResourceImportError('THREAD_SCOPE');
+   const route=Routes.channel(item.thread_id!);let channel:APIChannel;
+   try{channel=await get(route) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
+   const t=checkThread(channel,run.forum_id);
+   if(t.id!==item.thread_id||!('owner_id'in t)||t.owner_id!==client.user?.id)throw new ResourceImportError('MODO_OWNERSHIP');
+   let starter:APIMessage;try{starter=await get(Routes.channelMessage(t.id,t.id)) as APIMessage;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10008)throw new ResourceImportError('MODO_OWNERSHIP');throw error;}
+   if(starter?.id!==t.id||starter.channel_id!==t.id||starter.author?.id!==client.user?.id||starter.webhook_id||starter.content!==item.url||!starter.embeds?.some(e=>e.footer?.text===importMarker(item.id)))throw new ResourceImportError('MODO_OWNERSHIP');
+   if(!isModoResource(t.name??'',item.url))return 'kept';
+   if(!rest.delete)throw new ResourceImportError('MODO_UNAVAILABLE');
+   if(!await isCurrent())throw new ResourceImportError('PAUSED');
+   // Explicit Modo removal includes replies; only this verified imported thread.
+   try{await rest.delete(route,{reason:'Resource import: remove excluded Modo resource',signal:AbortSignal.timeout(15000)});}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}return 'removed';
+  },
+  archiveImported:async(run,item,isCurrent)=>{
+   if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||item.status!=='sent'||!postId(item.thread_id??''))throw new ResourceImportError('THREAD_SCOPE');
+   const route=Routes.channel(item.thread_id!);let channel:APIChannel;
+   try{channel=await get(route) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
+   const t=checkThread(channel,run.forum_id);
+   if(t.id!==item.thread_id||!('owner_id'in t)||t.owner_id!==client.user?.id)throw new ResourceImportError('ARCHIVE_OWNERSHIP');
+   let starter:APIMessage;try{starter=await get(Routes.channelMessage(t.id,t.id)) as APIMessage;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10008)throw new ResourceImportError('ARCHIVE_OWNERSHIP');throw error;}
+   if(starter?.id!==t.id||starter.channel_id!==t.id||starter.author?.id!==client.user?.id||starter.webhook_id||starter.content!==item.url||!starter.embeds?.some(e=>e.footer?.text===importMarker(item.id)))throw new ResourceImportError('ARCHIVE_OWNERSHIP');
+   if(t.thread_metadata?.archived===true)return 'archived';
+   if(!rest.patch)throw new ResourceImportError('ARCHIVE_UNAVAILABLE');
+   if(!await isCurrent())throw new ResourceImportError('PAUSED');
+   // Archive only: preserve lock state, title, tags, content and all replies.
+   const changed=checkThread(await rest.patch(route,{body:{archived:true},reason:'Resource import: free active thread capacity',signal:AbortSignal.timeout(15000)}) as APIChannel,run.forum_id);
+   if(changed.id!==t.id||changed.thread_metadata?.archived!==true)throw new Error('UNCONFIRMED_ARCHIVE');return 'archived';
   },
   renameImported:async(run,item,title,isCurrent)=>{
    if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||!postId(item.thread_id??'')||!title.trim()||title.length>100)throw new ResourceImportError('THREAD_SCOPE');
