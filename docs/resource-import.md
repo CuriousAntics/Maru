@@ -419,3 +419,111 @@ API request**, deploy this update and click **Resume** once. Subsequent scan rat
 limits wait automatically. Use **Refresh progress** to observe the thread count;
 do not restart the scan, start a new title pass, or re-publish the batch just to
 recover a rate-limit wait. No new environment variables or migration are needed.
+
+## Archive imported posts to free active-thread capacity
+
+Discord limits active threads across the server. Resource forum posts are threads,
+so importing many active posts can prevent members from creating other threads.
+Archiving preserves the post rather than deleting it. See Discord's
+[thread documentation](https://docs.discord.com/developers/topics/threads#active--archived-threads).
+
+Apply migrations `038_resource_post_archiving.sql` and
+`039_resource_platform_exclusions.sql` and `040_resource_modo_exclusion.sql`
+through the usual migration workflow.
+Deployment queues existing confirmed sent posts for archiving, but does not
+activate a paused import, publish resources, or call Discord from a migration.
+
+1. Keep the saved import paused. Select **Archive imported resource posts**.
+   This works even while an unrelated publication remains `unknown`.
+2. The **Post archiving** counts show pending, archiving, archived, missing, or
+   held posts. One saved post is handled per worker batch, spaced by five seconds;
+   capacity becomes available gradually as active posts are archived.
+3. The job verifies the saved guild, forum, exact thread ID, bot owner, bot starter
+   message, exact resource URL, and item-specific import marker. It sends only
+   `archived: true`. Names, tags, content, attribution, replies, attachments and
+   existing lock settings are preserved. Member-created or unverifiable posts
+   are left unchanged. Missing posts are recorded and never recreated by archiving.
+4. Pause stops the queue. **Resume post archiving** continues it. Temporary
+   Discord/network/database failures use the saved retry delay and existing
+   bounded background retry policy. Permanent failures stop with a diagnostic.
+   Lost PATCH responses or outcome-save failures reconcile the same thread ID
+   before another idempotent archive; no post creation is retried by this job.
+5. When the archive pass finishes, publication remains paused. Recheck the forum
+   for any existing unknown publication. If it stays unknown, inspect that item
+   and Discord before explicitly skipping it. Never guess that a post was not sent.
+6. Once unknown entries are resolved, type `IMPORT` and **Publish approved posts**.
+   The existing forum duplicate check still applies. Every newly confirmed post
+   is queued for archiving, and pending confirmed imports are archived before
+   another create is attempted. This automatic step also drains old pending
+   imports if publication is resumed without a separate archive pass.
+
+A confirmed Discord `160006`/`160007` capacity rejection now has a specific
+**THREAD_CAPACITY** notice and leaves the item approved, since Discord explicitly
+rejected its creation. It pauses publication rather than inventing an uncertain
+sent post. Other unknown delivery outcomes retain the no-blind-resend protections.
+
+Archiving is limited to this import's saved confirmed posts. It does not prune
+member discussions, delete resources, remove locks, or permanently reserve server
+capacity. Members can reopen unlocked posts through later activity; Maru does not
+continuously close their discussions. Run the archive pass again if needed.
+
+## Excluded resource platforms
+
+Facebook, Twitch and ArtStation links are skipped automatically without review.
+The policy covers their exact domains and subdomains, including mobile Facebook,
+Twitch clips, and artist ArtStation subdomains; `fb.watch` and `fb.com` are also
+excluded. Lookalike domains and URLs that merely mention a platform in a path or
+query are not treated as platform links.
+
+Migration 039 changes existing pending, approved and failed platform links to
+`skipped` with `LINK_PLATFORM`, preserving their other saved information. New
+source scans apply the same policy. A dispatch-time check also prevents an old
+or manually re-approved platform link from being sent, before any link-check
+network request or forum create. Bulk approval never reactivates skipped items.
+Already published posts are preserved and eligible for archiving. Unknown
+publication outcomes are left for duplicate reconciliation, not silently skipped.
+Existing off-source redirect checks continue to reject external shorteners that
+redirect to a different source.
+
+
+## Remove Modo resources created by this importer
+
+Modo is excluded by an explicit whole-word match in the saved title or resource
+URL, including version forms such as `Modo17` and `Modo 16.1`. URL percent escapes
+are decoded for matching at runtime. Original message text alone is not a removal
+criterion, and `Komodo` does not match. A newly fetched Modo page title is also
+excluded before an unpublished post can be created. Migration 040 marks existing
+pending/approved/failed matching entries skipped with `LINK_MODO`; sent and unknown
+outcomes are preserved until the separate removal/reconciliation steps.
+
+While paused, select **Remove imported Modo posts (including replies)**. This
+queues only matching, confirmed `sent` entries saved by this import. It does not
+scan the server for arbitrary Modo discussions. Deployment does not start deletion.
+
+Before each deletion, Maru verifies the guild, destination forum, exact saved
+thread ID, bot owner, bot-authored starter, absence of webhook authorship, exact
+resource URL and item-specific import marker. It also checks that the fresh
+Discord title or saved URL still matches Modo. A renamed post that no longer
+matches is kept. An unverifiable post is held without deletion.
+
+For these specifically authorized Modo imports, deletion removes the entire
+thread, including its replies, even when members have participated. It never
+selects member-created threads or other Maru messages outside this import.
+Contents cannot be recovered by Discord after deletion. Non-Maru/non-import
+ownership never authorizes a delete; no exception is made for a matching title.
+
+The **Modo removal** counts show pending/removing/removed/held/kept. A missing
+thread is reconciled as removed; it is never recreated. A durable removing claim
+and pre-dispatch audit survive lost responses and save failures. **Pause** stops
+the queue, and **Resume Modo removal** retries the same remaining saved threads.
+Staff grants and job revision are rechecked immediately before each DELETE.
+Temporary failures use the existing background retry policy; permanent failures
+pause with a diagnostic. Publication remains paused throughout and afterward.
+
+Recommended order for the current full server:
+
+1. Run **Remove imported Modo posts (including replies)** and wait for completion.
+2. Run **Archive imported resource posts** to free further active-thread capacity.
+3. Recheck the forum for duplicates and the existing unknown publication.
+4. Resolve any still-unknown outcome explicitly, then use **Publish approved posts**.
+   Future Facebook, Twitch, ArtStation and matching Modo resources stay skipped.
