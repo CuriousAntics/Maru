@@ -38,8 +38,8 @@ async function refresh(db:PoolClient,guild:string,id:string,publishing:boolean){
  await db.query('UPDATE resource_import_threads SET done=FALSE,before_id=NULL WHERE guild_id=$1 AND import_id=$2',[guild,id]);
  await db.query("UPDATE resource_imports SET phase='forum-list',publishing=$3,paused=FALSE,resume_task=NULL,retry_attempts=0,active_listed=FALSE,archive_before=NULL,error=NULL,next_at=NOW(),revision=revision+1 WHERE guild_id=$1 AND id=$2",[guild,id,publishing]);
 }
-export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff&{id:string;revision:number;action:'start'|'pause'|'resume'|'refresh'|'publish'|'publish_all'|'edit'|'skip'|'cleanup'|'recover'|'titles'|'archive'|'modo';source?:string;forum?:string;itemId?:string;itemRevision?:number;title?:string;tags?:string[];confirmation?:string;deps:ResourceDependencies}){
- if(!postUuid(i.id)||!Number.isInteger(i.revision)||i.revision<0||!['start','pause','resume','refresh','publish','publish_all','edit','skip','cleanup','recover','titles','archive','modo'].includes(i.action))throw new ResourceImportError('INPUT');
+export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff&{id:string;revision:number;action:'start'|'pause'|'resume'|'refresh'|'publish'|'publish_all'|'edit'|'skip'|'cleanup'|'recover'|'titles'|'archive'|'modo'|'approve_reviews';source?:string;forum?:string;itemId?:string;itemRevision?:number;title?:string;tags?:string[];confirmation?:string;deps:ResourceDependencies}){
+ if(!postUuid(i.id)||!Number.isInteger(i.revision)||i.revision<0||!['start','pause','resume','refresh','publish','publish_all','edit','skip','cleanup','recover','titles','archive','modo','approve_reviews'].includes(i.action))throw new ResourceImportError('INPUT');
  return postTx(pool,async db=>{
   await authorizeCommunity(db,i);
   const run=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[i.guildId,i.id])).rows[0];
@@ -54,7 +54,14 @@ export async function changeResourceImport(pool:Pick<Pool,'connect'>,i:PostStaff
    if(!run)throw new ResourceImportError('NOT_FOUND');if(i.action!=='pause'&&run.revision!==i.revision)throw new ResourceImportError('STALE');
    if((run.modo_active||run.archive_active||run.cleanup_active||run.recovery_active||run.title_refresh_active)&&i.action!=='pause')throw new ResourceImportError('BUSY');
    if(i.action==='pause')await db.query(`UPDATE resource_imports SET paused=TRUE,modo_active=FALSE,archive_active=FALSE,cleanup_active=FALSE,recovery_active=FALSE,title_refresh_active=FALSE,resume_task=CASE WHEN modo_active THEN 'modo' WHEN archive_active THEN 'archive' WHEN title_refresh_active THEN 'titles' WHEN cleanup_active THEN 'cleanup' WHEN recovery_active THEN 'recovery' ELSE resume_task END,retry_attempts=0,revision=revision+1 WHERE guild_id=$1 AND id=$2`,[i.guildId,i.id]);
-   else if(i.action==='modo'){
+   else if(i.action==='approve_reviews'){
+    if(!run.source_done)throw new ResourceImportError('SCANNING');
+    // Share the guild lock with dispatch; never invalidate an external create
+    // already in flight. Read-only scans may safely retry their current page.
+    if((await db.query("SELECT 1 FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='sending'",[i.guildId,i.id])).rowCount)throw new ResourceImportError('APPROVAL_BUSY');
+    await db.query("UPDATE resource_import_items SET status='approved',error=NULL,revision=revision+1 WHERE guild_id=$1 AND import_id=$2 AND (status='pending' OR status='failed' AND error='LINK_REVIEW')",[i.guildId,i.id]);
+    await db.query('UPDATE resource_imports SET revision=revision+1 WHERE guild_id=$1 AND id=$2',[i.guildId,i.id]);
+   }else if(i.action==='modo'){
     if(!run.paused||!run.source_done)throw new ResourceImportError('CLEANUP_PAUSE');
     if(!i.deps.removeModoImported)throw new ResourceImportError('MODO_UNAVAILABLE');
     const candidates=(await db.query<ResourceItem>("SELECT * FROM resource_import_items WHERE guild_id=$1 AND import_id=$2 AND status='sent' AND thread_id IS NOT NULL",[i.guildId,i.id])).rows.filter(item=>isModoResource(item.title,item.url));

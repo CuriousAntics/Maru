@@ -576,3 +576,26 @@ future publication and does not delete a possibly existing Discord post. The
 preview change does not automatically skip, resend, approve, or mark anything
 sent; the original no-blind-resend behavior and access checks remain in force.
 No migration or environment variable changes are needed.
+
+
+## Bulk approve suggestions and retry held link reviews
+
+Use **Approve all suggestions and retry held links** to approve pending suggestions
+and requeue only failed entries with `LINK_REVIEW`. The operation preserves their
+titles, tags, manual-title flags and earlier check details. Each requeued link
+still gets a fresh availability/source/exclusion check before a post is created;
+if verification is still inconclusive, it returns to held status for that attempt.
+
+This action does not clear the forum index or reset scan cursors, thread progress,
+publication intent, pause state, current errors or retry timers. An active batch
+can include the new approvals after its current work; a paused or preview-only
+batch still requires the normal publish control to start publication. A read-only
+page in flight may be re-read safely after approval changes the run revision.
+
+Sent, skipped, unknown and other failure categories are unchanged. An unconfirmed
+publication still blocks publishing until resolved. Source scanning must have
+completed, background cleanup/title/archive/removal jobs must be stopped, and
+normal Admin/full-access checks, CSRF proof and revision checks apply. If a forum
+create is already in flight, the action returns Busy without changing anything;
+wait for that request to settle and retry. The approval has an audit event and
+makes no Discord API create call itself. No migration or new variables are needed.
