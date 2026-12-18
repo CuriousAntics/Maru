@@ -8,11 +8,11 @@ import type {PostStaff} from './announcements.js';
 import {authorizeCommunity} from './community-settings.js';
 import {getStaffAccess} from './staff-access.js';
 import {digest} from './web-security.js';
-import {resourceUrls,resourceCandidate,excludedResourceReason,isModoResource} from './resource-links.js';
+import {resourceUrls,resourceCandidate,excludedResourceReason,isModoResource,resourceArchiveAge} from './resource-links.js';
 import type {ResourceItem,ResourceTag} from './resource-links.js';
 export type ResourceImport={guild_id:string;id:string;source_id:string;forum_id:string;actor_id:string;phase:string;paused:boolean;publishing:boolean;source_done:boolean;active_listed:boolean;archive_before:string|null;source_before:string|null;revision:number;scanned:string;error:string|null;cleanup_active:boolean;recovery_active:boolean;title_refresh_active:boolean;archive_active:boolean;modo_active:boolean;resume_task:'titles'|'cleanup'|'recovery'|'archive'|'modo'|null;retry_attempts:number};
 export type ImportResources={sourceName:string;forumName:string;tags:ResourceTag[];requiresTag:boolean};
-export type ResourceDependencies={removeModoImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'removed'|'missing'|'kept'>;archiveImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'archived'|'missing'>;readTitle?:(url:string)=>Promise<ResourceLinkCheck>;renameImported?:(run:ResourceImport,item:ResourceItem,title:string,isCurrent:()=>Promise<boolean>)=>Promise<{state:'updated'|'unchanged'|'manual'|'missing';title?:string}>;removeImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>,allowDelete?:boolean)=>Promise<'removed'|'missing'|'kept'>;checkLink:(url:string)=>Promise<ResourceLinkCheck>;botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
+export type ResourceDependencies={removeModoImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'removed'|'missing'|'kept'>;archiveImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>)=>Promise<'archived'|'missing'|'recent'>;readTitle?:(url:string)=>Promise<ResourceLinkCheck>;renameImported?:(run:ResourceImport,item:ResourceItem,title:string,isCurrent:()=>Promise<boolean>)=>Promise<{state:'updated'|'unchanged'|'manual'|'missing';title?:string}>;removeImported?:(run:ResourceImport,item:ResourceItem,isCurrent:()=>Promise<boolean>,allowDelete?:boolean)=>Promise<'removed'|'missing'|'kept'>;checkLink:(url:string)=>Promise<ResourceLinkCheck>;botId:()=>string;readRoles:(id:string)=>Promise<string[]|null>;inspect:(source:string,forum:string)=>Promise<ImportResources>;active:(forum:string)=>Promise<string[]>;archived:(forum:string,before:string|null)=>Promise<{ids:string[];next:string|null;more:boolean}>;messages:(channel:string,before:string|null,parent?:string)=>Promise<APIMessage[]>;create:(run:ResourceImport,item:ResourceItem)=>Promise<string>};
 export class ResourceImportError extends Error{constructor(public readonly code:string){super(code);}}
 export function resourceFailure(error:unknown):{code:string;retryable:boolean;delay:number}{
  if(error instanceof ResourceImportError)return {code:/^[A-Z0-9_]{1,40}$/.test(error.code)?error.code:'WORKER_ERROR',retryable:error.code==='RATE_LIMIT',delay:30};
@@ -349,6 +349,15 @@ async function stepResourcePostTask(pool:Pick<Pool,'query'|'connect'>,run:Resour
  const live=async(db:Pick<Pool,'query'>)=>{const row=(await db.query<ResourceImport>('SELECT * FROM resource_imports WHERE guild_id=$1 AND id=$2',[guild,run.id])).rows[0];return !!row&&row.revision===run.revision&&(run[active]?row.paused&&row[active]:!row.paused&&row.publishing);};
  const claimed=await postTx(pool,async db=>{
   await postLock(db,guild);if(!await live(db))return false;
+  if(!modo){
+   const age=resourceArchiveAge(item.source_date);
+   if(age!=='old'){
+    const state=age==='recent'?'recent':'held',reason=age==='recent'?'ARCHIVE_RECENT':'ARCHIVE_DATE';
+    await db.query("UPDATE resource_import_items SET archive_state=$5,archive_reason=$6,archive_checked_at=NOW() WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND status='sent' AND thread_id=$4 AND archive_state=ANY($7::text[])",[guild,run.id,item.id,item.thread_id,state,reason,states]);
+    await postAudit(db,guild,run.actor_id,'RESOURCE_IMPORT_ARCHIVE_CHECK',{import_id:run.id,item_id:item.id,state});
+    await db.query("UPDATE resource_imports SET next_at=NOW()+INTERVAL '5 seconds' WHERE guild_id=$1 AND id=$2 AND revision=$3",[guild,run.id,run.revision]);return false;
+   }
+  }
   const changed=await db.query(`UPDATE resource_import_items SET ${stateColumn}=$5,${reasonColumn}=NULL WHERE guild_id=$1 AND import_id=$2 AND id=$3 AND status='sent' AND thread_id=$4 AND ${stateColumn}=ANY($6::text[])`,[guild,run.id,item.id,item.thread_id,inFlight,states]);
   if(!changed.rowCount)return false;
   await postAudit(db,guild,run.actor_id,modo?'RESOURCE_IMPORT_MODO_DISPATCH':'RESOURCE_IMPORT_ARCHIVE_DISPATCH',{import_id:run.id,item_id:item.id,thread_id:item.thread_id});return true;
@@ -359,9 +368,9 @@ async function stepResourcePostTask(pool:Pick<Pool,'query'|'connect'>,run:Resour
   if(modo){
    if(!isModoResource(item.title,item.url))state='kept';
    else{const removed=await deps.removeModoImported!(run,item,current);if(!['removed','missing','kept'].includes(removed))throw Error('UNCONFIRMED_DELETE');state=removed==='missing'?'removed':removed;}
-  }else{state=await deps.archiveImported!(run,item,current);if(state!=='archived'&&state!=='missing')throw Error('UNCONFIRMED_ARCHIVE');}
+  }else{state=await deps.archiveImported!(run,item,current);if(!['archived','missing','recent'].includes(state))throw Error('UNCONFIRMED_ARCHIVE');}
  }catch(error){
-  if(error instanceof ResourceImportError&&['THREAD_SCOPE','ARCHIVE_OWNERSHIP','MODO_OWNERSHIP'].includes(error.code)){state='held';reason=error.code;}
+  if(error instanceof ResourceImportError&&['THREAD_SCOPE','ARCHIVE_OWNERSHIP','ARCHIVE_DATE','MODO_OWNERSHIP'].includes(error.code)){state='held';reason=error.code;}
   else throw error;
  }
  await postTx(pool,async db=>{

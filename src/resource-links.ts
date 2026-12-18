@@ -3,6 +3,14 @@ import {digest} from './web-security.js';
 import type {APIMessage,RESTPostAPIGuildForumThreadsJSONBody} from 'discord.js';
 export type ResourceTag={id:string;name:string;moderated?:boolean};
 export type ResourceItem={id:string;guild_id:string;import_id:string;url_key:string;url:string;source_message:string;author_name:string;author_username:string;author_id:string;source_text:string;source_date:string;title:string;tags:string[];revision:number;status:string;thread_id:string|null;error:string|null;modo_state?:string;modo_reason?:string|null;archive_state?:string;archive_reason?:string|null;title_manual?:boolean;title_job_state?:string;title_job_previous?:string|null;title_job_title?:string|null;title_job_reason?:string|null;recovery_state?:string;recovery_reason?:string|null;cleanup_state?:string;cleanup_reason?:string|null;link_state?:string;link_reason?:string|null;link_http_status?:number|null;link_checked_at?:Date|string|null};
+// Six calendar months in UTC, clamping month-end dates (e.g. Aug 31 -> Feb 28).
+// The original source timestamp is authoritative, never the new forum snowflake.
+export function resourceArchiveAge(sourceDate:string,now=new Date()):'old'|'recent'|'invalid'{
+ const shared=Date.parse(sourceDate);if(!Number.isFinite(shared)||!Number.isFinite(now.getTime()))return 'invalid';
+ const cutoff=new Date(now.getTime()),day=cutoff.getUTCDate();cutoff.setUTCDate(1);cutoff.setUTCMonth(cutoff.getUTCMonth()-6);
+ const last=new Date(cutoff.getTime());last.setUTCMonth(last.getUTCMonth()+1);last.setUTCDate(0);cutoff.setUTCDate(Math.min(day,last.getUTCDate()));
+ return shared<cutoff.getTime()?'old':'recent';
+}
 export function isModoResource(title:string,url:string):boolean{
  let decoded=url;try{decoded=decodeURIComponent(url);}catch{}
  return /(?:^|[^a-z0-9])modo(?:[ -]?\d{1,4}(?:\.\d+)?)?(?=$|[^a-z0-9])/i.test(title.normalize('NFKC')+'\n'+decoded);
