@@ -453,8 +453,8 @@ activate a paused import, publish resources, or call Discord from a migration.
    and Discord before explicitly skipping it. Never guess that a post was not sent.
 6. Once unknown entries are resolved, type `IMPORT` and **Publish approved posts**.
    The existing forum duplicate check still applies. Every newly confirmed post
-   is queued for archiving, and pending confirmed imports are archived before
-   another create is attempted. This automatic step also drains old pending
+   is checked against the six-month original-date policy below. Eligible pending
+   imports are archived before another create is attempted; recent ones are skipped. This automatic step also drains old pending
    imports if publication is resumed without a separate archive pass.
 
 A confirmed Discord `160006`/`160007` capacity rejection now has a specific
@@ -527,3 +527,35 @@ Recommended order for the current full server:
 3. Recheck the forum for duplicates and the existing unknown publication.
 4. Resolve any still-unknown outcome explicitly, then use **Publish approved posts**.
    Future Facebook, Twitch, ArtStation and matching Modo resources stay skipped.
+
+
+## Keep the last six months of resources active
+
+Migration `041_resource_archive_age.sql` changes future archive attempts to use
+an age cutoff. A resource is archived only when its **original source message**
+was shared more than six calendar months before the attempt. The newly created
+forum post date is not used. Dates are compared as instants in UTC, with calendar
+month subtraction and end-of-month clamping (for example, August 31 minus six
+months is February 28, or February 29 in a leap year). Exactly-on-cutoff and future
+source timestamps are protected from archiving.
+
+This policy applies to both automatic post-publication archiving and the manual
+**Archive imported resource posts** pass, including pending work resumed after
+deployment. Recent entries are marked `recent` with `ARCHIVE_RECENT`; they do not
+block remaining publication or get retried on every worker tick. Unverifiable
+dates are held with `ARCHIVE_DATE`, rather than guessed old enough to archive.
+
+The change never unarchives a post. Previously archived posts remain archived,
+even when their original resource dates fall within six months. A `recent` result
+means this archive attempt was skipped; it does not assert that a previously
+archived post has been reopened. The migration changes only allowed state values,
+preserving saved jobs, existing archives, publication totals and unknown outcomes.
+
+As time passes, running the manual archive pass again re-evaluates original dates
+against the current cutoff. This patch does not add a daily archive sweep after
+an import is complete. The six-month exception also does not prevent Discord's
+own inactivity archiving or a moderator from archiving a post.
+
+Recent imported posts that remain active still consume server thread capacity.
+Capacity rejections continue to pause publication safely. Platform/Modo exclusion,
+Modo removal, duplicate detection and link checking are unaffected by this rule.

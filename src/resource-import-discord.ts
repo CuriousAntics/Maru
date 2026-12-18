@@ -4,7 +4,7 @@ import {postId} from './announcements.js';
 import {ResourceImportError} from './resource-import.js';
 import type {ResourceDependencies} from './resource-import.js';
 import {checkResourceLinkWithTitles} from './resource-link-check.js';
-import {resourcePost,importMarker,isModoResource} from './resource-links.js';
+import {resourcePost,importMarker,isModoResource,resourceArchiveAge} from './resource-links.js';
 export function resourceImportDependencies(client:Client,guildId:string,token:string,override?:Pick<REST,'get'|'post'>&Partial<Pick<REST,'delete'|'patch'>>):ResourceDependencies{
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
@@ -75,6 +75,7 @@ export function resourceImportDependencies(client:Client,guildId:string,token:st
   },
   archiveImported:async(run,item,isCurrent)=>{
    if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||item.status!=='sent'||!postId(item.thread_id??''))throw new ResourceImportError('THREAD_SCOPE');
+   const age=resourceArchiveAge(item.source_date);if(age==='invalid')throw new ResourceImportError('ARCHIVE_DATE');if(age==='recent')return 'recent';
    const route=Routes.channel(item.thread_id!);let channel:APIChannel;
    try{channel=await get(route) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return 'missing';throw error;}
    const t=checkThread(channel,run.forum_id);
