@@ -559,3 +559,20 @@ own inactivity archiving or a moderator from archiving a post.
 Recent imported posts that remain active still consume server thread capacity.
 Capacity rejections continue to pause publication safely. Platform/Modo exclusion,
 Modo removal, duplicate detection and link checking are unaffected by this rule.
+
+
+## Locate an unconfirmed publication
+
+When an item has an unknown delivery outcome, **Import progress** now links
+straight to **Review unconfirmed publications (count)**. This opens the
+**Unconfirmed only** preview, with the affected title, URL, original message,
+and existing **Skip unconfirmed item** control. The normal **Needs review** view
+also puts unknown outcomes first, ahead of approved and pending resources.
+Pagination and item-action redirects retain the selected view.
+
+Finding an item does not resolve its delivery outcome. Recheck the forum and
+inspect Discord before deciding to skip. Skipping excludes that one item from
+future publication and does not delete a possibly existing Discord post. The
+preview change does not automatically skip, resend, approve, or mark anything
+sent; the original no-blind-resend behavior and access checks remain in force.
+No migration or environment variable changes are needed.
