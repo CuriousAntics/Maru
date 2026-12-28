@@ -88,3 +88,23 @@ Link protection has separate saves for repeated URLs and known scam-domain match
 ## Custom slash-command responses
 
 `/custom-commands` manages saved public text/emoji/media-link responses such as `/magic`. New entries default Off; Admins and full-access Mods may manage them and ordinary Mods may view. Enabled commands are available to all members subject to Discord permissions. Maru synchronizes individual guild slash-command registrations in the background, preserving built-ins and unrelated commands. See [custom-commands.md](custom-commands.md) for registration recovery and live acceptance. Requires migration `019_custom_slash_responses.sql` before startup.
+
+## Dashboard navigation and theme
+
+Selected server pages show the server name in the header. Use the small **Switch server** link to return to the server picker. The picker keeps server IDs in form values; normal navigation displays server names. Other tabs remain bound to the server in their own URLs.
+
+**Overview** is a direct link. Remaining pages are grouped into native dropdowns:
+
+| Category | Pages |
+| --- | --- |
+| Moderation | Moderation cases, AutoMod, Honeypot, Modmail, Link protection, Raid response |
+| Community | Community roles, Welcome messages, Starboard, Forms |
+| Publishing | Announcements, Stream alerts, Social workspace |
+| Automation | Custom commands, Scheduled chat clear |
+| Administration | Server settings, Action log |
+
+Dropdowns open with Enter or Space, close with Escape or an outside click, and remain usable without JavaScript. The current page and its category are highlighted. On smaller screens the menus expand in the navigation flow.
+
+The shared theme uses Dinusty's dark plum background (`#140611`), off-white text (`#f7f6f3`) and yellow accent (`#f1e052`), with matching plum surfaces and visible keyboard focus outlines. No external font, asset or script is required.
+
+This update changes presentation only. Existing settings, permissions, form proofs, schedules, sessions and saved data are preserved; no database migration is required.

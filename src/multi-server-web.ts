@@ -1,3 +1,4 @@
+import {workspaceBrand,staffNavigation} from './dashboard-navigation.js';
 import {createHmac} from 'node:crypto';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import type {Pool} from 'pg';
@@ -17,14 +18,14 @@ export function scopeServerHtml(source:string,guildId:string){
  // Only authored HTML tags are changed. Escaped member content and external URLs remain literal.
  return source.replace(/<(?:a|form|img|button|source)\b[^>]*>/gi,tag=>tag.replace(/(\s)(href|action|src|formaction)=(['"])(\/[^'"]*)\3/gi,(_,space:string,key:string,quote:string,path:string)=>`${space}${key}=${quote}${serverPath(guildId,path)}${quote}`));
 }
-function serverResponse(response:ServerResponse,guildId:string,name:string,selector:string):ServerResponse{
+function serverResponse(response:ServerResponse,guildId:string,name:string,path:string):ServerResponse{
  let proxy:ServerResponse;
  proxy=new Proxy(response,{get(target,key){
   if(key==='setHeader')return (header:string,value:string|string[]|number)=>{if(header.toLowerCase()!=='set-cookie')target.setHeader(header,value);return proxy;};
   if(key==='writeHead')return (...args:any[])=>{const n=typeof args[1]==='string'?2:1,headers=args[n];if(headers&&typeof headers==='object'&&!Array.isArray(headers)){const changed={...headers};for(const k of Object.keys(changed)){if(k.toLowerCase()==='location')changed[k]=serverPath(guildId,String(changed[k]));if(k.toLowerCase()==='set-cookie')delete changed[k];}args[n]=changed;}(target.writeHead as Function).apply(target,args);return proxy;};
   if(key==='end')return (...args:any[])=>{if(String(target.getHeader('content-type')??'').startsWith('text/html')&&typeof args[0]==='string'){
-   let page=scopeServerHtml(args[0],guildId).replace('Development workspace',e(name));
-   page=page.replace('</header>','</header>'+selector);args[0]=page;
+   let page=scopeServerHtml(args[0].replace(workspaceBrand(),workspaceBrand(name)).replace(staffNavigation(),staffNavigation(path)),guildId);
+   page=page.replace('<div class="header-actions">','<div class="header-actions"><a class="server-switch" href="/servers">Switch server</a>');args[0]=page;
   }(target.end as Function).apply(target,args);return proxy;};
   const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
  }});return proxy;
@@ -59,7 +60,7 @@ export function createMultiServerDashboard(o:{pool:Pick<Pool,'query'|'connect'>;
   let failed=false;for(const g of o.guilds)try{if(await access(g,user)!=='none')return g.guildId;}catch{failed=true;}if(failed)throw Error('SERVER_LOOKUP_UNAVAILABLE');return null;
  },onSessionReplaced:revoke});
  const handlers=new Map(o.guilds.map(g=>[g.guildId,createDashboardHandler({...g,config})]));
- const selector=(token:string,list:Choice[],selected?:string)=>`<section class="card" aria-label="Server selector"><form method="post" action="/servers/select"><input type="hidden" name="csrf" value="${e(formProof(token,'server-select'))}"><label>Server<select name="guild">${list.map(g=>`<option value="${g.id}"${g.id===selected?' selected':''}>${e(g.name)} · ${g.id}</option>`).join('')}</select></label><button>Switch server</button> <a href="/servers">All my servers</a></form>${selected?`<p>Selected server: <strong>${e(list.find(g=>g.id===selected)?.name??selected)}</strong> · ${selected}. Every control below applies to this server.</p>`:''}</section>`;
+ const selector=(token:string,list:Choice[],selected?:string)=>`<section class="card" aria-label="Server selector"><form method="post" action="/servers/select"><input type="hidden" name="csrf" value="${e(formProof(token,'server-select'))}"><label>Server<select name="guild">${list.map(g=>`<option value="${g.id}"${g.id===selected?' selected':''}>${e(g.name)}</option>`).join('')}</select></label><button>Open server</button></form></section>`;
  async function body(request:IncomingMessage,keys:string[]){
   if(request.headers.origin!==config!.origin||request.headers['content-type']?.split(';')[0]?.trim()!=='application/x-www-form-urlencoded')throw Error('REQUEST_REJECTED');
   const chunks:Buffer[]=[];let size=0;for await(const chunk of request){const b=Buffer.from(chunk);size+=b.length;if(size>2048)throw Error('REQUEST_REJECTED');chunks.push(b);}
@@ -71,7 +72,7 @@ export function createMultiServerDashboard(o:{pool:Pick<Pool,'query'|'connect'>;
    if(!config){message(response,503,'Dashboard setup pending','Dashboard sign-in has not been configured yet.');return;}
    if(['/auth/discord','/auth/discord/callback'].includes(path)){if(path==='/auth/discord')await pool.query('DELETE FROM dashboard_identities WHERE expires_at<=NOW()');await auth(request,response);return;}
    const token=readCookie(request,cookieName('session',config.secure)),who=await identity(token);
-   if(!who||!token){if(path==='/')html(response,200,nonce=>loginPage(nonce).replace('Development workspace','Server workspace'));else if(request.method==='GET')redirect(response,'/');else message(response,403,'Sign-in required','Sign in again and reopen the selected server page.');return;}
+   if(!who||!token){if(path==='/')html(response,200,nonce=>loginPage(nonce).replace(staffNavigation(),''));else if(request.method==='GET')redirect(response,'/');else message(response,403,'Sign-in required','Sign in again and reopen the selected server page.');return;}
    const matched=/^\/g\/(\d{17,20})(\/.*)?$/.exec(path),guildId=matched?.[1],entry=guildId?entries.get(guildId):undefined;
    if(path==='/auth/logout'||matched&&matched[2]==='/auth/logout'){
     if(request.method!=='POST'){message(response,405,'Method not allowed','Use the sign-out button.');return;}
@@ -89,7 +90,7 @@ export function createMultiServerDashboard(o:{pool:Pick<Pool,'query'|'connect'>;
    if(['/','/dashboard','/servers'].includes(path)){
     if(request.method!=='GET'){message(response,405,'Method not allowed','Open the server selector.');return;}
     const list=await choices(who.user_id);
-    html(response,200,nonce=>layout('Choose a server',`<div class="hero"><div class="eyebrow">Emperor Maru</div><h1>Choose a server</h1><p>Signed in as ${e(who.display_name)}. Each server has separate settings, staff access, schedules, and history.</p></div>${list.length?selector(token,list,entries.has(who.preferred_guild_id)?who.preferred_guild_id:undefined):'<div class="notice">No available configured servers currently grant you Maru staff access. Check your staff mappings and the bot’s server membership.</div>'}`,nonce,logoutProof(token)).replace('Development workspace','Server workspace'));return;
+    html(response,200,nonce=>layout('Choose a server',`<div class="hero"><div class="eyebrow">Emperor Maru</div><h1>Choose a server</h1><p>Signed in as ${e(who.display_name)}. Each server has separate settings, staff access, schedules, and history.</p></div>${list.length?selector(token,list,entries.has(who.preferred_guild_id)?who.preferred_guild_id:undefined):'<div class="notice">No available configured servers currently grant you Maru staff access. Check your staff mappings and the bot’s server membership.</div>'}`,nonce,logoutProof(token)).replace(staffNavigation(),''));return;
    }
    if(matched){
     if(!entry){message(response,404,'Server unavailable','This server is not configured for this Maru instance.');return;}
@@ -98,11 +99,10 @@ export function createMultiServerDashboard(o:{pool:Pick<Pool,'query'|'connect'>;
     const scoped=guildSessionToken(token,entry.guildId),saved=await pool.query(`INSERT INTO dashboard_sessions(token_hash,guild_id,user_id,display_name,expires_at,is_scoped) VALUES($1,$2,$3,$4,$5,TRUE)
       ON CONFLICT(token_hash) DO UPDATE SET expires_at=LEAST(dashboard_sessions.expires_at,EXCLUDED.expires_at) WHERE dashboard_sessions.guild_id=EXCLUDED.guild_id AND dashboard_sessions.user_id=EXCLUDED.user_id RETURNING token_hash`,[digest(scoped),entry.guildId,who.user_id,who.display_name,who.expires_at]);
     if(saved.rowCount!==1)throw Error('SESSION_SCOPE');
-    const list=await choices(who.user_id,{id:entry.guildId,name:name(entry),access:a});
     const oldUrl=request.url,oldCookie=request.headers.cookie;
     try{
      request.url=(matched[2]||'/')+url.search;request.headers.cookie=`${cookieName('session',config.secure)}=${scoped}`;
-     await handlers.get(entry.guildId)!(request,serverResponse(response,entry.guildId,name(entry),selector(token,list,entry.guildId)));
+     await handlers.get(entry.guildId)!(request,serverResponse(response,entry.guildId,name(entry),matched[2]||'/dashboard'));
     }finally{request.url=oldUrl;request.headers.cookie=oldCookie;}return;
    }
    // Older bookmarks may redirect for viewing. Unscoped writes are never assigned to a default server.

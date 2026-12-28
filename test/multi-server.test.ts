@@ -58,7 +58,7 @@ test('server selection validates origin, proof, duplicates and method',async()=>
  const response=await post('/servers/select',switchForm(b));assert.equal(response.status,303);assert.equal(response.headers.get('location'),`/g/${b}/dashboard`);
 });
 test('selected pages show the correct server, scoped links/forms, and escaped names',async()=>{
- const response=await request(`/g/${a}/dashboard`),text=await response.text();assert.equal(response.status,200);assert.match(text,/Test &lt;server&gt;/);assert.match(text,new RegExp(`href="/g/${a}/forms"`));assert.match(text,new RegExp(`action="/g/${a}/auth/logout"`));assert.match(text,/action="\/servers\/select"/);assert.doesNotMatch(text,/Development workspace/);assert.match(text,/Selected server:/);
+ const response=await request(`/g/${a}/dashboard`),text=await response.text();assert.equal(response.status,200);assert.match(text,/Test &lt;server&gt;/);assert.match(text,new RegExp(`href="/g/${a}/forms"`));assert.match(text,new RegExp(`action="/g/${a}/auth/logout"`));assert.match(text,/href="\/servers">Switch server/);assert.doesNotMatch(text,/aria-label="Server selector"|action="\/servers\/select"|Development workspace|Selected server:/);const header=text.match(/<header>([\s\S]*?)<\/header>/)![1]!;assert.match(header,/class="brand server-brand"/);assert.doesNotMatch(header.replace(/<[^>]*>/g,''),new RegExp(a));
 });
 test('scoped sessions use different secret keys and remain bound to the same identity expiry',async()=>{
  await request(`/g/${a}/settings`);await request(`/g/${b}/settings`);assert.notEqual(guildSessionToken(token,a),guildSessionToken(token,b));
@@ -182,4 +182,11 @@ test('initializing an additional server preserves existing configuration and cre
 test('logout persistence failure rolls back both identity and session revocation',async()=>{
  await request(`/g/${a}/settings`);failSql='DELETE FROM dashboard_identities';assert.equal((await post('/auth/logout',new URLSearchParams({csrf:logoutProof(token)}))).status,503);failSql=undefined;
  assert.equal((await query('SELECT * FROM dashboard_identities')).rows.length,1);assert.equal((await query('SELECT * FROM dashboard_sessions WHERE token_hash=$1',[digest(token)])).rows.length,1);
+});
+
+test('the separate server picker shows names while keeping server IDs in protected form values',async()=>{
+ const text=await(await request('/servers')).text();assert.match(text,/aria-label="Server selector"/);assert.match(text,new RegExp(`value="${a}"[^>]*>Test &lt;server&gt;</option>`));assert.match(text,new RegExp(`value="${b}"[^>]*>Main server</option>`));assert.doesNotMatch(text,/<nav[^>]*data-staff-navigation|Every control below applies/);assert.equal((await post('/servers/select',switchForm(b))).headers.get('location'),`/g/${b}/dashboard`);
+});
+test('the selected navigation highlights a nested page and keeps the server-switch link global',async()=>{
+ const page=await(await request(`/g/${a}/settings`)).text();assert.match(page,new RegExp(`href="/g/${a}/settings" aria-current="page"`));assert.match(page,/<summary>Administration<\/summary>/);assert.match(page,/href="\/servers">Switch server/);assert.doesNotMatch(page,new RegExp(`href="/g/${a}/servers"`));
 });
