@@ -12,7 +12,7 @@ threads, stage channels, categories, and other servers are excluded.
 
 ## Install and preserve existing schedules
 
-1. Apply this patch after the resource-import feature and run `npm run check`
+1. Keep the earlier database migrations present, apply this patch, and run `npm run check`
    and `npm run build`.
 2. Run `npm run db:migrate` to apply `031_chat_clear_schedules.sql`. Production
    must apply this migration before starting the updated bot.

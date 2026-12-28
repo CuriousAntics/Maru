@@ -1,5 +1,4 @@
-import {resourceImportDependencies} from './resource-import-discord.js';
-import {startResourceImportWorker} from './resource-import.js';
+import type {ModmailWeb} from './modmail-web.js';
 import { actionLogDependencies } from './action-log-discord.js';
 import {selfRoleDependencies,handleSelfRoleButton} from './self-role-discord.js';
 import {startSelfRoleWorker} from './self-roles.js';
@@ -49,7 +48,7 @@ import type { RESTGetAPIGuildMemberResult, RESTPostAPIChannelMessageResult } fro
 import type {DashboardOptions} from './dashboard.js';
 import {packetGuildId} from './guild-routing.js';
 
-export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:string;token:string;communityEvents:boolean;memberEvents:boolean;webConfig?:ReturnType<typeof dashboardConfig>;isStopping:()=>boolean}){
+export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:string;token:string;communityEvents:boolean;memberEvents:boolean;webConfig?:ReturnType<typeof dashboardConfig>;modmail?:ModmailWeb;isStopping:()=>boolean}){
  const {client,pool,guildId,token,communityEvents,memberEvents,webConfig}=input;
  let stopping=false,communityConnected=false;
  const ready=()=>!stopping&&!input.isStopping()&&communityConnected&&client.isReady()&&client.guilds.cache.get(guildId)?.available===true;
@@ -75,10 +74,9 @@ export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:str
   const streamAlertDeps = {discord: announcementDeps, providers: createStreamProviders({twitchClientId: process.env.TWITCH_CLIENT_ID, twitchClientSecret: process.env.TWITCH_CLIENT_SECRET, youtubeKey: process.env.YOUTUBE_API_KEY})};
   const welcomeDeps = welcomeDependencies(client, guildId, token, memberEvents);
   const actionLogDeps = actionLogDependencies(client, guildId, token, memberEvents);
-  const resourceImportDeps=resourceImportDependencies(client,guildId,token);
   const selfRoleDeps = selfRoleDependencies(client,guildId,token);
   const dashboardOptions:DashboardOptions = {
-    pool, guildId, config: webConfig, guildName:()=>client.guilds.cache.get(guildId)?.name??guildId,
+    pool, guildId, config: webConfig, modmail:input.modmail, guildName:()=>client.guilds.cache.get(guildId)?.name??guildId,
     isBotReady: ready,
     sendTestMessage: async (channelId, body) => {
       const message = await client.rest.post(Routes.channelMessages(channelId), {
@@ -97,7 +95,6 @@ export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:str
     scamFeedStatus: scamFeed.status,
     readCommunityResources: communityResources(client, guildId, communityEvents),
     selfRoleDependencies: selfRoleDeps,
-    resourceImportDependencies:resourceImportDeps,
     readHoneypotResources: honeypotResources(client, guildId),
     readAutoModResources: autoModResources(client, guildId),
     readStarboardResources: starboardResources(client, guildId),
@@ -112,7 +109,6 @@ export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:str
     },
   };
   const actionLogWorker = startActionLogWorker(pool, guildId, actionLogDeps, ready);
-  const resourceImportWorker=startResourceImportWorker(pool,guildId,resourceImportDeps,ready);
   const selfRoleWorker = startSelfRoleWorker(pool,guildId,selfRoleDeps,ready);
   const streamAlertWorker = startStreamAlertWorker(pool, guildId, streamAlertDeps, ready);
   const announcementWorker = startAnnouncementWorker(pool, guildId, announcementDeps, ready);
@@ -220,7 +216,7 @@ export function createGuildRuntime(input:{client:Client;pool:pg.Pool;guildId:str
     }
   },
   stop:async()=>{stopping=true;
-    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop(), actionLogWorker.stop(), selfRoleWorker.stop(), resourceImportWorker.stop()]);
+    const stoppedWorkers = await Promise.allSettled([starboardWorker.stop(), autoModWorker.stop(), honeypotWorker.stop(), communityWorker.stop(), raidWorker.stop(), scamFeedWorker.stop(), chatClearWorker.stop(), customCommandWorker.stop(), inlineCommandWorker.stop(), formsWorker.stop(), welcomeWorker.stop(), announcementWorker.stop(), streamAlertWorker.stop(), actionLogWorker.stop(), selfRoleWorker.stop()]);
    if(stoppedWorkers.some(r=>r.status==='rejected'))throw Error('GUILD_WORKER_SHUTDOWN');
   },
  };

@@ -3,7 +3,8 @@
 Maru supports an explicit allowlist of up to ten Discord servers in one running
 bot and one website. The shared dashboard has a server selector. Each server
 retains its own staff mappings/grants, settings, channels, roles, forms and files,
-cases, Starboards, announcements, alerts, resource imports, and clear schedules.
+cases, Starboards, announcements, alerts, Modmail conversations, and clear schedules.
+Historical resource import records remain saved per server after importer retirement.
 
 Use the existing Maru Test application and rename it **Emperor Maru**. Its bot
 user ID, token, application ID, and OAuth client secret remain the same, so it
@@ -36,9 +37,9 @@ No second service or database is needed. Keep the current `DISCORD_TOKEN`,
    rename it/its bot as desired. Keep using that application's credentials.
 2. Invite that same bot to the main server with `bot` and `applications.commands`
    scopes. Grant the permissions needed for the features you intend to enable.
-   The resource importer needs channel/history access, sending/posts, thread
-   replies, embeds, attachments, and Manage Threads; moderation and role features
-   need their separately documented permissions and role hierarchy.
+   For Modmail private threads and transcripts, follow the channel permissions in
+   [the Modmail setup guide](modmail.md). Moderation and role features need their
+   separately documented permissions and role hierarchy.
 3. Copy both server IDs with Discord Developer Mode. These are server IDs, not
    channel IDs, role IDs, application IDs, or bot tokens.
 4. Set this in both Railway and the local `.env` used for setup commands, replacing

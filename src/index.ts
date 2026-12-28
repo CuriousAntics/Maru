@@ -1,5 +1,6 @@
+import {createModmail} from './modmail-discord.js';
 import {createServer} from 'node:http';
-import {Client,Events,GatewayIntentBits,MessageFlags} from 'discord.js';
+import {Client,Events,GatewayIntentBits,MessageFlags,Partials} from 'discord.js';
 import pg from 'pg';
 import {configuredGuildIds,port,required} from './config.js';
 import {dashboardConfig} from './web-security.js';
@@ -12,11 +13,13 @@ async function main():Promise<void>{
  const pool=new pg.Pool({connectionString:required('DATABASE_URL'),max:Math.max(5,Math.min(20,guildIds.length*5)),connectionTimeoutMillis:5000,idleTimeoutMillis:30000,query_timeout:5000});
  const communityEvents=process.env.COMMUNITY_EVENTS_ENABLED==='true';
  const memberEvents=communityEvents||process.env.WELCOME_EVENTS_ENABLED==='true'||process.env.ACTION_LOG_EVENTS_ENABLED==='true';
- const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.GuildMessageReactions,GatewayIntentBits.MessageContent,...(memberEvents?[GatewayIntentBits.GuildMembers]:[]),...(communityEvents?[GatewayIntentBits.GuildVoiceStates]:[])]});
+ const client=new Client({partials:[Partials.Channel],intents:[GatewayIntentBits.DirectMessages,GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.GuildMessageReactions,GatewayIntentBits.MessageContent,...(memberEvents?[GatewayIntentBits.GuildMembers]:[]),...(communityEvents?[GatewayIntentBits.GuildVoiceStates]:[])]});
  let stopping=false,webConfig:ReturnType<typeof dashboardConfig>;
  try{webConfig=dashboardConfig(process.env);}catch{console.error('Dashboard configuration is invalid; dashboard sign-in is disabled.');}
  const runtimes=new Map<string,ReturnType<typeof createGuildRuntime>>();
  let dashboard:ReturnType<typeof createMultiServerDashboard>|undefined;
+ const modmail=createModmail(client,pool,guildIds,token,()=>!stopping&&client.isReady());
+ client.on(Events.MessageCreate,message=>{void modmail.message(message).catch(()=>console.error('A Modmail message could not be processed.'));});
  const server=createServer((request,response)=>{
   if(request.url!=='/healthz'){if(dashboard)void dashboard(request,response);else response.writeHead(503).end('Starting');return;}
   void(async()=>{let databaseReady=false;try{await pool.query('SELECT 1');databaseReady=true;}catch{}
@@ -26,7 +29,7 @@ async function main():Promise<void>{
  });
  async function shutdown(exitCode:number){
   if(stopping)return;stopping=true;const deadline=setTimeout(()=>process.exit(exitCode||1),10000);deadline.unref();
-  const stopped=await Promise.allSettled([...runtimes.values()].map(r=>r.stop()));
+  const stopped=await Promise.allSettled([modmail.stop(),...[...runtimes.values()].map(r=>r.stop())]);
   if(stopped.some(r=>r.status==='rejected'))console.error('A server worker could not finish shutdown; review saved work after restart.');
   await client.destroy();await Promise.allSettled([pool.end(),new Promise<void>(resolve=>server.close(()=>resolve()))]);process.exitCode=exitCode;
  }
@@ -45,7 +48,7 @@ async function main():Promise<void>{
  client.on(Events.VoiceStateUpdate,(_old,state)=>runtimes.get(state.guild.id)?.voiceChanged());
  client.on(Events.Raw,packet=>{if(stopping)return;try{routeGuildPacket(runtimes,packet);}catch{console.error('A server event could not be processed.');}});
  client.on(Events.InteractionCreate,async interaction=>{
-  if(stopping)return;const r=interaction.guildId?runtimes.get(interaction.guildId):undefined;
+  if(stopping)return;try{if(await modmail.interaction(interaction))return;}catch{console.error('A Modmail interaction could not be completed.');return;}const r=interaction.guildId?runtimes.get(interaction.guildId):undefined;
   if(!r||!r.ready()){if(interaction.isRepliable())try{await interaction.reply({content:'This server is not configured or is temporarily unavailable.',flags:MessageFlags.Ephemeral});}catch{}return;}
   try{await r.interaction(interaction);}catch{console.error('A server interaction could not be completed.');}
  });
@@ -56,7 +59,7 @@ async function main():Promise<void>{
   stage='server initialization';
   await initializeConfiguredGuilds(pool,guildIds);
   for(const guildId of guildIds){
-   runtimes.set(guildId,createGuildRuntime({client,pool,guildId,token,communityEvents,memberEvents,webConfig,isStopping:()=>stopping}));
+   runtimes.set(guildId,createGuildRuntime({client,pool,guildId,token,communityEvents,memberEvents,webConfig,modmail:{deps:modmail.deps,verify:modmail.verify},isStopping:()=>stopping}));
   }
   dashboard=createMultiServerDashboard({pool,config:webConfig,guilds:[...runtimes.values()].map(r=>r.dashboardOptions)});
   stage='HTTP health server';await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(listenPort,'0.0.0.0',resolve);});
