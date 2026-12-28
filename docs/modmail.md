@@ -55,6 +55,8 @@ A queued acknowledgement means the message was saved for delivery, not that staf
 8. Closing freezes new intake and internal-note capture for that ticket. Already accepted deliveries finish first. Maru writes a plain text transcript in the saved staff log channel, confirms its message ID, then locks and archives the thread. A final anonymous DM tells the member the conversation has closed.
 9. New DMs after closure start a new conversation. A message sent while closure is still in progress must be resent after it finishes.
 
+New transcript headers show the server name and the member’s and closing staff member’s Discord display name plus username, with IDs retained in parentheses. Names are looked up when the transcript is generated. If a name cannot be resolved, the saved ID is used. Existing transcript files are preserved. Staff names remain private to the staff transcript.
+
 The transcript includes the member's messages, requested staff replies and their delivery states, internal notes received while Maru was online, internal staff IDs, timestamps, attachment URLs and close reason. It is private staff material. Previously saved edits/deletions are retained as originally observed. Staff notes sent after closing begins are not added to that transcript.
 
 The transcript upload is limited to 7.5 MB. An oversized transcript stops closure rather than archiving without a saved transcript. Contact the bot maintainer for an unusually large conversation. Uploaded file links can expire; a transcript is not a permanent backup of attachment bytes. Maru retains conversation records in PostgreSQL; this patch does not add a retention or deletion policy.

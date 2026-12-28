@@ -1,7 +1,7 @@
 import {ChannelType,PermissionFlagsBits as P,REST,Routes,MessageFlags,ActionRowBuilder,ModalBuilder,TextInputBuilder,TextInputStyle,StringSelectMenuBuilder} from 'discord.js';
-import type {Client,Interaction,Message,APIMessage,APIChannel,RESTGetAPIGuildMemberResult} from 'discord.js';
-import type {MailPool,MailDeps,MailTicket,MailJob,MailEntry} from './modmail.js';
-import {ModmailError,mailSettings,mailStaff,mailMarker,mailTranscript,stageMail,acceptMail,staffMail,noteMail,stepMail} from './modmail.js';
+import type {Client,Interaction,Message,APIMessage,APIChannel,APIUser,RESTGetAPIGuildMemberResult} from 'discord.js';
+import type {MailPool,MailDeps,MailTicket,MailJob,MailEntry,MailTranscriptNames} from './modmail.js';
+import {ModmailError,mailSettings,mailStaff,mailMarker,mailTranscript,mailIdentity,stageMail,acceptMail,staffMail,noteMail,stepMail} from './modmail.js';
 import {getStaffAccess} from './staff-access.js';
 import {postId,postUuid} from './announcements.js';
 const mentions={parse:[] as never[],replied_user:false};
@@ -37,6 +37,16 @@ export function createModmail(client:Client,pool:MailPool,guilds:string[],token:
  const m=await rest.post(Routes.channelMessages(channel),{body:{...body,allowed_mentions:mentions,nonce:job.id.replaceAll('-','').slice(0,25),enforce_nonce:true},...(files?{files}:{}),signal:call.signal(15000)}) as APIMessage;
  if(!postId(m.id)||m.channel_id!==channel||m.author?.id!==client.user?.id||m.webhook_id||!m.embeds?.some(e=>e.footer?.text===mailMarker(job)))throw new Error('UNCONFIRMED');if(files?.some(f=>!m.attachments?.some(a=>a.filename===f.name&&a.size===f.data.length)))throw new Error('UNCONFIRMED_ATTACHMENT');return m.id;};
  const dm=async(user:string)=>{let c:APIChannel;try{c=await rest.post(Routes.userChannels(),{body:{recipient_id:user},signal:call.signal(15000)}) as APIChannel;}catch(err){if(err&&typeof err==='object'&&'code'in err&&Number(err.code)===50007)throw err;throw new ModmailError('DM_UNAVAILABLE');}if(c.type!==ChannelType.DM||!c.recipients?.some(u=>u.id===user))throw new ModmailError('DM');return c.id;};
+ const transcriptNames=async(t:MailTicket):Promise<MailTranscriptNames>=>{
+  const names=new Map<string,string>();
+  await Promise.all([...new Set([t.user_id,...(t.closed_by?[t.closed_by]:[])])].map(async id=>{try{
+   const user=await rest.get(Routes.user(id),{signal:call.signal(5000)}) as APIUser;
+   if(user.id!==id||typeof user.username!=='string'||!user.username.trim())return;
+   const tag=user.discriminator&&/^[0-9]{4}$/.test(user.discriminator)&&user.discriminator!=='0000'?`${user.username}#${user.discriminator}`:`@${user.username}`;
+   names.set(id,typeof user.global_name==='string'&&user.global_name.trim()?`${user.global_name} (${tag})`:tag);
+  }catch{/* Optional labels must not prevent the transcript from being saved. */}}));
+  return {server:client.guilds.cache.get(t.guild_id)?.name,member:names.get(t.user_id),closedBy:t.closed_by?names.get(t.closed_by):undefined};
+ };
  const deps:MailDeps={member,resources,deliver:async(job,t,entry,entries)=>{
  const footer={text:mailMarker(job)},guildName=(client.guilds.cache.get(job.guild_id)?.name??job.guild_id).slice(0,100);
  if(job.kind==='panel')return send(job.target_channel!,job,{embeds:[{title:'Contact the Mod Team',description:'Click below to contact this server’s moderators privately. Maru will send you a DM. Your conversation is visible to the staff team and is saved in a staff transcript when closed. Please enable direct messages from server members.',footer}],components:[{type:1,components:[{type:2,style:1,label:'Contact Mod Team',custom_id:`mm:start:${job.guild_id}`}]}]});
@@ -46,7 +56,7 @@ export function createModmail(client:Client,pool:MailPool,guilds:string[],token:
  const thread=await rawThread(t);
  if(job.kind==='archive'){if(thread.thread_metadata!.archived!==true||thread.thread_metadata!.locked!==true){const c=await rest.patch(Routes.channel(t.thread_id!),{body:{archived:true,locked:true},signal:call.signal(15000)}) as APIChannel;if(c.id!==t.thread_id||!('thread_metadata'in c)||!c.thread_metadata?.archived||!c.thread_metadata!.locked)throw new Error('UNCONFIRMED');}return t.thread_id!;}
  if(job.kind==='transcript'){
- const data=mailTranscript(t,entries);if(data.length>7_500_000)throw new ModmailError('TRANSCRIPT_SIZE');return send(t.log_channel,job,{embeds:[{title:`Modmail transcript · ${t.user_id}`,description:`Ticket ${t.id}\nReason: ${t.close_reason??''}\nStaff thread: https://discord.com/channels/${t.guild_id}/${t.thread_id}`,footer}],attachments:[{id:'0',filename:`modmail-${t.id}.txt`}]},[{name:`modmail-${t.id}.txt`,data}]);
+ const names=await transcriptNames(t),data=mailTranscript(t,entries,names);if(data.length>7_500_000)throw new ModmailError('TRANSCRIPT_SIZE');return send(t.log_channel,job,{embeds:[{title:`Modmail transcript · ${mailIdentity(names.member,t.user_id)}`.slice(0,256),description:`Ticket ${t.id}\nReason: ${t.close_reason??''}\nStaff thread: https://discord.com/channels/${t.guild_id}/${t.thread_id}`,footer}],attachments:[{id:'0',filename:`modmail-${t.id}.txt`}]},[{name:`modmail-${t.id}.txt`,data}]);
  }
  if(job.kind==='closed_notice')return send(await dm(t.user_id),job,{embeds:[{title:`Mod Team · ${guildName}`,description:'This Modmail conversation has been closed. Send another message if you need further help.',footer}]});
  if(job.kind==='receipt'){if(!entry)throw new ModmailError('ENTRY');if(thread.thread_metadata!.archived&&!thread.thread_metadata!.locked)await reopenThread(t.thread_id!);return send(t.thread_id!,job,{embeds:[{title:'Mod Team reply delivered',description:entry.body,footer}],components:mailControls(t.id)});}
