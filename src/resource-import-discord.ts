@@ -1,3 +1,4 @@
+import {withoutOriginalMessage} from './resource-original-links.js';
 import {ChannelType,GatewayIntentBits,PermissionFlagsBits,REST,Routes,RateLimitError} from 'discord.js';
 import type {APIChannel,APIMessage,Client,RESTGetAPIGuildMemberResult} from 'discord.js';
 import {postId} from './announcements.js';
@@ -9,7 +10,44 @@ export function resourceImportDependencies(client:Client,guildId:string,token:st
  const rest=override??new REST({version:'10',retries:0,timeout:15000,rejectOnRateLimit:()=>true}).setToken(token);
  const get=(route:`/${string}`,query?:URLSearchParams)=>rest.get(route,{query,signal:AbortSignal.timeout(15000)});
  const checkThread=(t:APIChannel,forum:string)=>{if(!t||t.type!==ChannelType.PublicThread||t.guild_id!==guildId||t.parent_id!==forum||!postId(t.id))throw new ResourceImportError('THREAD_SCOPE');return t;};
+ const originalPost=async(run:Parameters<NonNullable<ResourceDependencies['removeOriginalLink']>>[0],item:Parameters<NonNullable<ResourceDependencies['removeOriginalLink']>>[1],restoring=false)=>{
+  if(run.guild_id!==guildId||item.guild_id!==guildId||item.import_id!==run.id||item.status!=='sent'||!postId(item.thread_id??'')||restoring&&!item.original_restore_archive)throw new ResourceImportError('THREAD_SCOPE');
+  let channel:APIChannel;try{channel=await get(Routes.channel(item.thread_id!)) as APIChannel;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10003)return null;throw error;}
+  const t=checkThread(channel,run.forum_id);if(t.id!==item.thread_id||!('owner_id'in t)||t.owner_id!==client.user?.id||typeof t.thread_metadata?.archived!=='boolean')throw new ResourceImportError('ORIGINAL_OWNERSHIP');
+  let starter:APIMessage;try{starter=await get(Routes.channelMessage(t.id,t.id)) as APIMessage;}catch(error){if(error&&typeof error==='object'&&'code'in error&&Number(error.code)===10008){if(restoring)throw new ResourceImportError('ORIGINAL_OWNERSHIP');return null;}throw error;}
+  if(starter?.id!==t.id||starter.channel_id!==t.id||starter.author?.id!==client.user?.id||starter.webhook_id||starter.content!==item.url||!starter.embeds?.some(embed=>embed.footer?.text===importMarker(item.id)))throw new ResourceImportError('ORIGINAL_OWNERSHIP');
+  return {thread:t,message:starter};
+ };
  return {
+  inspectOriginalForum:async forum=>{
+   if(!postId(forum))throw new ResourceImportError('CHANNELS');
+   const guild=await client.guilds.fetch(guildId);const me=await guild.members.fetchMe({force:true}),channel=await guild.channels.fetch(forum,{force:true});
+   if(!channel||channel.guildId!==guildId||channel.type!==ChannelType.GuildForum)throw new ResourceImportError('CHANNELS');
+   if(!channel.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel,PermissionFlagsBits.ReadMessageHistory,PermissionFlagsBits.SendMessagesInThreads,PermissionFlagsBits.EmbedLinks,PermissionFlagsBits.ManageThreads]))throw new ResourceImportError('PERMISSIONS');
+  },
+  restoreOriginalArchive:async(run,item)=>{
+   const post=await originalPost(run,item,true);if(!post)return 'missing';if(post.thread.thread_metadata?.archived)return 'archived';
+   if(!rest.patch)throw new ResourceImportError('ORIGINAL_UNAVAILABLE');
+   const changed=checkThread(await rest.patch(Routes.channel(post.thread.id),{body:{archived:true},reason:'Resource import: restore archive state after source-link cleanup',signal:AbortSignal.timeout(15000)}) as APIChannel,run.forum_id);
+   if(changed.id!==post.thread.id||changed.thread_metadata?.archived!==true)throw Error('UNCONFIRMED_ARCHIVE_RESTORE');return 'archived';
+  },
+  removeOriginalLink:async(run,item,isCurrent,archiveIntent)=>{
+   let post=await originalPost(run,item);if(!post)return 'missing';
+   const expected=`https://discord.com/channels/${guildId}/${run.source_id}/${item.source_message}`;
+   let embeds=withoutOriginalMessage(post.message.embeds,importMarker(item.id),expected);if(!embeds)return 'unchanged';
+   if(!rest.patch)throw new ResourceImportError('ORIGINAL_UNAVAILABLE');
+   if(post.thread.thread_metadata?.archived){
+    if(!await archiveIntent()||!await isCurrent())throw new ResourceImportError('PAUSED');
+    const changed=checkThread(await rest.patch(Routes.channel(post.thread.id),{body:{archived:false},reason:'Resource import: temporarily open for source-link cleanup',signal:AbortSignal.timeout(15000)}) as APIChannel,run.forum_id);
+    if(changed.id!==post.thread.id||changed.thread_metadata?.archived!==false)throw Error('UNCONFIRMED_UNARCHIVE');
+    post=await originalPost(run,item);if(!post)return 'missing';
+    embeds=withoutOriginalMessage(post.message.embeds,importMarker(item.id),expected);if(!embeds)return 'unchanged';
+   }
+   if(!await isCurrent())throw new ResourceImportError('PAUSED');
+   const edited=await rest.patch(Routes.channelMessage(post.thread.id,post.thread.id),{body:{embeds,allowed_mentions:{parse:[],roles:[],users:[],replied_user:false}},signal:AbortSignal.timeout(15000)}) as APIMessage;
+   if(edited?.id!==post.thread.id||edited.channel_id!==post.thread.id||edited.author?.id!==client.user?.id||edited.webhook_id||edited.content!==item.url||withoutOriginalMessage(edited.embeds??[],importMarker(item.id),expected)!==null)throw Error('UNCONFIRMED_ORIGINAL_EDIT');
+   return 'updated';
+  },
   checkLink:checkResourceLinkWithTitles,
   readTitle:checkResourceLinkWithTitles,
   botId:()=>client.user?.id??'',

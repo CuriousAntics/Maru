@@ -599,3 +599,53 @@ normal Admin/full-access checks, CSRF proof and revision checks apply. If a foru
 create is already in flight, the action returns Busy without changing anything;
 wait for that request to settle and retry. The approval has an audit event and
 makes no Discord API create call itself. No migration or new variables are needed.
+
+## Remove Original message jump links after the import finishes
+
+Use **Remove Original message links** after publication is complete and there are
+no pending, approved, sending or unknown entries. Failed/held links that were never
+published do not have forum posts to edit. The action starts a saved, paused
+maintenance job over confirmed `sent` posts only. It never starts automatically
+on deployment. Migration `042_resource_original_links.sql` adds its checkpoints.
+
+The job removes only the **Original message** field from Maru's marked attribution
+embed when its value exactly matches that item's saved guild/source/message jump
+link. It preserves the resource URL, copied source text, author attribution,
+original date, import marker, other rich embeds, attachments, components, replies,
+title and forum tags. An already-cleaned post is unchanged; a missing starter or
+thread is recorded rather than recreated. Unexpected ownership, edited jump-link
+fields or non-rich embed structures are held without reconstructing their content.
+
+Every mutation verifies the saved server, destination forum, exact thread and
+starter IDs, thread owner, starter author, absence of webhook authorship, exact
+resource URL and import marker. Only Maru's saved imported posts are selected.
+The source channel itself is not needed for this job: forum permissions and the
+saved item metadata suffice, including if the source was already deleted.
+
+Archived posts require special handling because Discord can reject message edits
+in archived threads. Before temporarily opening one, Maru records a durable
+obligation to restore its archive state. The next worker step restores that same
+thread before any more importer mutations. Threads that started active stay
+active; threads that started archived are returned to archived. Lock settings
+are never changed. Only one pending restoration is processed at a time.
+
+**Pause** stops further content edits. Restoration of a thread already opened by
+this job still completes as a compensating action, even if the requesting staff
+member subsequently loses access. Restoration independently rechecks Maru's
+ownership and import marker. If restoration fails, the saved retry delay is
+respected and other importer work remains blocked rather than accumulating open
+threads. The dashboard links directly to the affected thread. Fix the indicated
+permissions/capacity problem before continuing if intervention is needed.
+
+**Resume Original message cleanup** continues the saved queue. An interrupted
+edit reads the same starter again; it does not create a message or repeat an
+already-completed field removal. Temporary failures use the existing bounded
+job retry policy. Missing posts and changed/unverified content remain recorded.
+No raw URLs, tokens or response bodies are written to diagnostic logs.
+
+Wait until the job finishes, archive restoration is no longer pending, and the
+**Original message cleanup** counts are checked. `updated` and `unchanged` posts
+have been verified; inspect `held` entries and any `missing` results before
+considering source-channel deletion. Keeping the source until this verification
+is recommended, even though the cleanup can run without it. This action does not
+delete the source channel or remove the saved source metadata from the database.
