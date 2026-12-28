@@ -85,7 +85,7 @@ export function createModmail(client:Client,pool:MailPool,guilds:string[],token:
  const options=await eligible(m.author.id);if(!options.length){await notify(m.author.id,'Modmail is not available in a server you share with Maru.');return;}
  if(!await stageMail(pool,m.author.id,m.id,body))return;
  const route=(await pool.query<{guild_id:string}>('SELECT guild_id FROM modmail_routes WHERE user_id=$1',[m.author.id])).rows[0];const target=options.find(o=>o.id===route?.guild_id)??(!route&&options.length===1?options[0]:undefined);
- if(target){await acceptMail(pool,{guild:target.id,user:m.author.id,source:m.id,deps});await notify(m.author.id,`Your message has been queued for the Mod Team in ${target.name}. Staff can read this conversation and save a transcript. To contact another server, use its Contact Mod Team button.`);}
+ if(target){await acceptMail(pool,{guild:target.id,user:m.author.id,source:m.id,deps});await notify(m.author.id,`Your message has been queued for the Mod Team in ${target.name}.`);}
  else {const menu=new StringSelectMenuBuilder().setCustomId(`mm:select:${m.id}`).setPlaceholder('Choose the server to contact').addOptions(options.slice(0,25).map(o=>({label:o.name,value:o.id})));await notify(m.author.id,'Choose which server should receive this message. Only that server’s staff will receive it. Each message awaiting selection has its own menu.',[new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu).toJSON()]);}
  }catch(err){await notify(m.author.id,explanation(err));}
  };
@@ -97,7 +97,7 @@ export function createModmail(client:Client,pool:MailPool,guilds:string[],token:
  const guild=i.customId.slice('mm:start:'.length);if(!guilds.includes(guild)||guild!==i.guildId||i.message.author.id!==client.user?.id||i.message.webhookId)throw new ModmailError('GUILD');await i.deferReply({flags:MessageFlags.Ephemeral});
  const s=await mailSettings(pool,guild);if(!s.enabled||!s.panel_channel||i.channelId!==s.panel_channel)throw new ModmailError('DISABLED');
  // Do not create an empty conversation or bind a route unless the opening DM succeeds.
- if(!(await member(guild,i.user.id)))throw new ModmailError('MEMBER');await notify(i.user.id,`You are contacting the Mod Team in ${client.guilds.cache.get(guild)?.name??guild}. Reply here with your message. Staff can read and retain this conversation; a transcript is saved when it closes. Attachment links may expire.`);
+ if(!(await member(guild,i.user.id)))throw new ModmailError('MEMBER');await notify(i.user.id,`You are contacting the Mod Team in ${client.guilds.cache.get(guild)?.name??guild}. Reply here with your message.`);
  await pool.query('INSERT INTO modmail_routes(user_id,guild_id) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET guild_id=$2',[i.user.id,guild]);await i.editReply('Check your DMs and send Maru your message.');return true;
  }
  if(i.isStringSelectMenu()&&i.customId.startsWith('mm:select:')){
